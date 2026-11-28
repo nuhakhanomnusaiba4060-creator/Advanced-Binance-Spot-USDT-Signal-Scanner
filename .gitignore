@@ -1,0 +1,85 @@
+
+# ============================================================
+# Binance Spot Smart Signal Scanner V4
+# File: .gitignore
+# Version: 4.0.0
+# ============================================================
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# API credentials and private keys
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Runtime logs
+logs/
+*.log
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.bak
+*.old
+
+# Local environment configuration
+.python-version
+
+# Local database files
+*.sqlite
+*.sqlite3
+*.db
+
+# Local test artifacts
+test_output/
+coverage.xml
+
+# Generated reports
+reports/generated/
+
+# Local cache
+.cache/
+.cache_data/
