@@ -246,3 +246,43 @@ IMPORTANT:
 This checkpoint does not certify full pipeline integration,
 live scanner readiness, or profitability.
 No source code was modified during this audit.
+
+## PHASE 2 AUDIT CHECKPOINT — 2026-11-29
+
+### Verified Branch State
+- Main SHA: db5299bae93d78bace51270a81fe1e25231cee01
+- Development SHA: ddd0eaabfa5dfde854a6c55a85dc4ec27f5b3c9b
+- Checkpoint commit: docs: record verified V4 audit checkpoint
+- Main branch modified: No
+
+### Architecture and Formula Audit Findings
+1. BTC regime requires only 60 candles while calculating EMA200.
+2. BTC regime permission field does not match validator field names.
+3. Risk Manager exposes net_rr_t1/t2/t3; Validator and Ranker expect net_rr.
+4. Liquidity Engine exposes orderbook_age_seconds; Validator expects timestamp.
+5. Missing duplicate-check warning is incorrectly added to validation failures.
+6. Entry distance calculation is ineffective because proposed_entry equals current price in all three identified setups.
+7. EMA configuration differs between config.py and technical_engine.py.
+8. ScoringEngine require_all_layers=False does not permit approval with missing layers.
+9. Scoring and validation missing-data policies require a unified contract.
+
+### Phase 2 Status
+- Seven-layer weights: Initial verification complete
+- Classification thresholds: Initial verification complete
+- Missing-data policy: Design decision pending
+- BTC regime interface: Mismatch confirmed
+- Risk interface: Mismatch confirmed
+- Liquidity interface: Mismatch confirmed
+- Entry distance formula: Issue confirmed
+- EMA configuration: Mismatch confirmed
+- Full architecture contract: Pending
+- Source modifications: None
+- New tests executed: None
+
+### Next Priority
+Complete the architecture contract and missing-data policy.
+Then prepare coordinated fixes with regression tests.
+Do not bypass the main.py pipeline safety boundary.
+Do not activate the scanner before integration tests pass.
+
+This audit does not certify live scanner readiness or profitability.
