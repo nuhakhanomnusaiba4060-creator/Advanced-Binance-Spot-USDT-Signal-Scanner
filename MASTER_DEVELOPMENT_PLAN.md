@@ -286,3 +286,52 @@ Do not bypass the main.py pipeline safety boundary.
 Do not activate the scanner before integration tests pass.
 
 This audit does not certify live scanner readiness or profitability.
+
+## PHASE 2 ARCHITECTURE CONTRACT — CORRECTED FINDINGS
+
+### Branch Verification
+- Development Branch: v4-balanced-development
+- Verified SHA: 2410e05f1bb25ef8f7d72415d184f260ece66c34
+- Main SHA: db5299bae93d78bace51270a81fe1e25231cee01
+- Latest documentation checkpoint verified: Yes
+
+### Corrections to Earlier Audit
+1. ScoringEngine supports normalized partial scoring when require_all_layers=False.
+2. However, final approval intentionally remains blocked if any layer is missing.
+3. This is a conservative policy, not an implementation bug.
+4. Duplicate-check warning issue is confirmed: validate() passes reasons to _check_duplicate(), which places the missing-check warning in the rejection list.
+
+### Additional Verified Findings
+1. config.py layer keys do not fully match ScoringEngine aliases:
+   - liquidity_order_flow
+   - fundamental_onchain
+2. BTCRegimeEngine calculates EMA200 but requires only 60 candles.
+3. SignalValidator expects a generic net_rr field; RiskResult exposes net_rr_t1/t2/t3.
+4. SignalRanker also expects generic net_rr.
+5. LiquidityResult exposes orderbook_age_seconds, not a timestamp field.
+6. Entry distance compares current price with proposed_entry, which is set to current price in all three setup types.
+7. TechnicalEngine and BTCRegimeEngine use EMA20/50/200; config.py declares EMA9/20/50/200.
+
+### Proposed Canonical Architecture Policy
+- Required scoring layers: BTC, Technical, Volume, Liquidity, Entry, Risk.
+- Fundamental/On-chain: optional only when genuinely unavailable.
+- Missing layer scores must never be fabricated.
+- Normalize only over available permitted weights.
+- Display score coverage.
+- Final validation gates remain mandatory.
+- Canonical risk/reward metric: T2 net R:R.
+- Liquidity freshness: validate measured orderbook_age_seconds.
+- Entry chase protection: compare market price with setup-specific reference level.
+- BTC EMA200 analysis requires at least 200 valid closed candles.
+
+### Current Status
+- Architecture audit: Initial implementation-level audit complete.
+- Canonical interface contract: Proposed, not yet implemented.
+- Missing-data policy: Proposed, not yet implemented.
+- Source files changed: None.
+- New tests run: None.
+- Scanner activation: Still blocked intentionally.
+
+### Next Priority
+Prepare coordinated implementation across affected engines, validators, configuration and regression tests.
+Preserve Spot-only restrictions and the main.py safety boundary.
