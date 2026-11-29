@@ -527,7 +527,6 @@ class SignalRanker:
         """Compatibility alias."""
         return self.rank(candidates, max_signals)
 
-
 def rank_signals(
     candidates: Optional[list[Any]],
     max_signals: int = 3,
@@ -536,4 +535,3 @@ def rank_signals(
     return SignalRanker(
         max_signals=max_signals
     ).rank(candidates)
-।
