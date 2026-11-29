@@ -1,6 +1,6 @@
 
 """
-Fundamental Data Provider V1.0.0
+Fundamental Data Provider V1.0.1
 Python 3.11+
 Read-only public data collection. No score fabrication.
 """
@@ -143,21 +143,11 @@ class FundamentalDataProvider:
                 ),
             },
             "developer_data": {
-                "github_stars": developer.get(
-                    "stars"
-                ),
-                "github_forks": developer.get(
-                    "forks"
-                ),
-                "github_subscribers": developer.get(
-                    "subscribers"
-                ),
-                "github_total_issues": developer.get(
-                    "total_issues"
-                ),
-                "github_closed_issues": developer.get(
-                    "closed_issues"
-                ),
+                "github_stars": developer.get("stars"),
+                "github_forks": developer.get("forks"),
+                "github_subscribers": developer.get("subscribers"),
+                "github_total_issues": developer.get("total_issues"),
+                "github_closed_issues": developer.get("closed_issues"),
                 "github_pull_requests_merged": developer.get(
                     "pull_requests_merged"
                 ),
@@ -233,6 +223,11 @@ class FundamentalDataProvider:
                 "errors": [
                     "No verified project mapping exists for this symbol."
                 ],
+                "score": None,
+                "score_note": (
+                    "No verified project mapping exists. "
+                    "No fundamental score is generated."
+                ),
             }
 
         sources: dict[str, Any] = {}
