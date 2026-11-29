@@ -1,0 +1,184 @@
+Binance Spot Smart Signal Scanner V4
+
+Master Development Plan — Balanced Edition
+
+Repository: "nuhakhanomnusaiba4060-creator/Advanced-Binance-Spot-USDT-Signal-Scanner"
+Baseline branch: "main"
+Claimed baseline commit: "1e6feb08c48af06e9f722c6178ffe785896cbffa"
+Baseline verification: Pending
+Development branch: "v4-balanced-development"
+Formula: V4.0 — Seven-Layer, 100-Point
+Market: Binance Spot USDT Only
+Python: 3.11+
+
+---
+
+1. Primary Objectives
+
+1. Scalp ও Short-term Swing-কে সমান গুরুত্ব দেওয়া।
+2. নির্ভরযোগ্য Entry, Stop Loss ও Target তৈরি করা।
+3. অতিরিক্ত কঠোর Filter দিয়ে সিগন্যাল বন্ধ না করা।
+4. দুর্বল সিগন্যাল বাড়িয়ে লাভজনকতার ভান না করা।
+5. Fees ও Slippage-সহ Net Profitability যাচাই করা।
+6. বর্তমান "main" Scanner ও Telegram Delivery সুরক্ষিত রাখা।
+
+2. Phase 1 — Repository Audit & Verified Baseline
+
+Status: Initial audit started; detailed verification pending.
+
+- [x] Repository URL শনাক্ত
+- [x] "main" Branch শনাক্ত
+- [x] প্রাথমিক File Structure পর্যবেক্ষণ
+- [x] "coin_selector.py"-এর সঠিক নাম Screenshot দিয়ে নিশ্চিত
+- [ ] Development Branch সরাসরি যাচাই
+- [ ] Baseline Commit SHA যাচাই
+- [ ] সব Python ফাইলের তালিকা তৈরি
+- [ ] সব Workflow-এর অবস্থান যাচাই
+- [ ] পূর্ণ Dependency ও Interface Mapping
+- [ ] সাম্প্রতিক Test Failure History
+- [ ] Analytics ও Signal History reconciliation
+- [ ] Verified Baseline Freeze
+
+3. Phase 2 — Architecture & Formula
+
+- [ ] V4 Architecture চূড়ান্ত করা
+- [ ] Seven-Layer Scoring যাচাই
+- [ ] Missing Data Policy নির্ধারণ
+- [ ] Scalp ও Swing পৃথক Calibration
+- [ ] Signal Classification ও Threshold যাচাই
+- [ ] Formula ও Documentation সামঞ্জস্য
+
+Seven-Layer Scoring
+
+Layer| Weight
+BTC Market Regime| 15
+Technical Structure| 20
+Volume Momentum| 15
+Liquidity & Order Flow| 15
+Entry Quality| 15
+Risk & Reward| 10
+Fundamental & On-chain| 10
+Total| 100
+
+Initial Signal Classification
+
+- 85–100: EXCELLENT BUY
+- 75–84: STRONG BUY
+- Below 75: No approved signal
+
+Score alone cannot approve a signal. All mandatory safety and validation gates must pass.
+
+4. Phase 3 — Market Data Engine
+
+- [ ] Binance Spot Data Validation
+- [ ] Closed Candle Validation
+- [ ] Data Freshness ও API Failure Handling
+- [ ] BTC Market Regime Validation
+- [ ] Market Breadth ও Volatility Context
+- [ ] Missing Data যেন ভুল Score তৈরি না করে
+
+5. Phase 4 — Coin Selection & Market Filter
+
+- [ ] USDT Spot Eligibility
+- [ ] 24h Volume ও Trade Activity
+- [ ] Spread, Order-book Depth ও Slippage
+- [ ] Stablecoin, Leveraged Token ও Tokenized Stock Exclusion
+- [ ] Scalp ও Swing উপযোগী Coin Selection
+- [ ] Filter Rejection Diagnostics
+
+6. Phase 5 — Signal Intelligence
+
+- [ ] Technical Structure
+- [ ] Volume Momentum
+- [ ] Liquidity ও Order Flow
+- [ ] Breakout ও Retest Confirmation
+- [ ] Fundamental/On-chain Data Integration
+- [ ] Score Calibration ও Signal Ranking
+
+7. Phase 6 — Entry & Risk Management
+
+- [ ] Entry Price Calculation
+- [ ] ATR ও Structure-based Stop Loss
+- [ ] T1, T2, T3 Calculation
+- [ ] Fees ও Slippage-সহ Net R:R
+- [ ] Position Sizing ও সর্বোচ্চ 1% Risk
+- [ ] Invalid বা অতিরিক্ত দূরের Target প্রত্যাখ্যান
+- [ ] Minimum Order Value Validation
+
+8. Phase 7 — Signal Validation & Ranking
+
+- [ ] Scalp ও Swing পৃথক Ranking
+- [ ] একই Coin-এর Duplicate Signal Control
+- [ ] সর্বোচ্চ 3 Signals per Scan
+- [ ] দুর্বল Signal প্রত্যাখ্যান
+- [ ] Balanced Signal Frequency পরীক্ষা
+
+9. Phase 8 — Scanner & Telegram
+
+- [ ] Scanner Integration
+- [ ] Telegram Command ও Secret Alignment
+- [ ] Bengali Signal Explanation
+- [ ] Entry, SL, T1/T2/T3 ও Net Profit Display
+- [ ] DRY_RUN ও LIVE Mode Validation
+- [ ] Workflow Integration Test
+
+10. Phase 9 — Tracking & Analytics
+
+- [ ] Canonical Signal Ledger
+- [ ] Entry Hit বনাম Actual Fill পৃথক করা
+- [ ] Stop Loss ও Target Execution Order
+- [ ] Partial Profit Accounting
+- [ ] Fees ও Slippage-সহ Net PNL
+- [ ] Scalp ও Swing পৃথক Performance
+- [ ] 24-hour Report Validation
+- [ ] Daily Report Schedule: 00:05 Bangladesh Time বজায় রাখা
+
+11. Phase 10 — Final QA & Performance Validation
+
+- [ ] Level 1: Syntax ও Import
+- [ ] Level 2: Functionality ও Config Compatibility
+- [ ] Level 3: Integration ও Regression
+- [ ] Historical Backtest
+- [ ] Out-of-sample Validation
+- [ ] Paper/Forward Test
+- [ ] Drawdown ও Profit Factor যাচাই
+- [ ] Final Release Review
+
+12. Performance Review Targets
+
+- Positive Net Expectancy
+- Profit Factor target greater than 1.30
+- Positive Net PNL
+- Controlled Maximum Drawdown
+- At least 100 forward-test entry-eligible observations
+
+These are validation targets, not guaranteed outcomes.
+
+13. Permanent Development Rules
+
+1. "main" Branch অকারণে পরিবর্তন করা যাবে না।
+2. প্রতিটি ফাইলের পূর্ণ Dependency যাচাই করে পরিবর্তন করতে হবে।
+3. একই ফাইল অপ্রয়োজনে বারবার পরিবর্তন করা যাবে না।
+4. Test না চালিয়ে PASS লেখা যাবে না।
+5. Verified File পরিবর্তনের প্রয়োজন না থাকলে Freeze থাকবে।
+6. একটি কাজ শেষ হলে পরবর্তী পরিকল্পিত কাজ শুরু করতে হবে।
+7. প্রতিটি পরিবর্তনে Version, Reason, Test Evidence ও Commit SHA রাখতে হবে।
+8. Scanner এবং Tracking/Analytics failure একে অপরকে অকারণে থামাতে পারবে না।
+9. Futures ও Margin সম্পূর্ণ নিষিদ্ধ।
+10. অনুমানভিত্তিক Fundamental Score বা Profitability দাবি করা যাবে না।
+
+14. Current Project Status
+
+- Initial Repository Audit: Started
+- Detailed Dependency Mapping: Pending
+- Baseline SHA Verification: Pending
+- Baseline Freeze: Pending
+- Development Branch Verification: Pending
+- Phase 2–10: Not started / not verified
+- Master Development Chart: This document
+
+Next Priority: Complete Repository Audit, Dependency Mapping, Verified Baseline Freeze, then proceed with architecture and implementation.
+
+Project: Binance Spot Smart Signal Scanner V4
+Development Branch: "v4-balanced-development"
+Trading Mode: Spot Only
