@@ -1,0 +1,373 @@
+
+"""
+File: signal_tracker_adapter.py
+System: Binance Spot Smart Signal Scanner V4
+Version: 4.0.1
+
+Purpose:
+- Convert approved TradingSignal objects into SignalTracker payloads.
+- Register successful ScannerResult signals.
+- Keep tracking failures non-blocking.
+- Never execute trades or confirm real fills.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from enum import Enum
+from typing import Any
+
+
+LOGGER = logging.getLogger("binance_spot_v4.tracker_adapter")
+
+APPROVED_SIGNAL_TYPES = {
+    "STRONG BUY",
+    "EXCELLENT BUY",
+}
+
+
+class SignalTrackerAdapterError(Exception):
+    """Raised when a signal cannot be safely mapped."""
+
+
+def _get(obj: Any, *names: str, default=None):
+    if isinstance(obj, dict):
+        for name in names:
+            if name in obj:
+                return obj[name]
+    else:
+        for name in names:
+            if hasattr(obj, name):
+                return getattr(obj, name)
+    return default
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return value.value
+
+    enum_value = getattr(value, "value", None)
+    if enum_value is not None:
+        return enum_value
+
+    if isinstance(value, datetime):
+        return value.isoformat()
+
+    if hasattr(value, "isoformat") and callable(value.isoformat):
+        try:
+            return value.isoformat()
+        except Exception:
+            pass
+
+    return value
+
+
+def _number(value: Any, field: str) -> float:
+    try:
+        if isinstance(value, bool) or value is None:
+            raise ValueError
+
+        result = float(value)
+
+        if result <= 0 or result != result:
+            raise ValueError
+
+        if result in (float("inf"), float("-inf")):
+            raise ValueError
+
+        return result
+
+    except (TypeError, ValueError, OverflowError):
+        raise SignalTrackerAdapterError(
+            f"Invalid or missing price field: {field}"
+        )
+
+
+class SignalTrackerAdapter:
+    """
+    Safe adapter between ScannerResult and SignalTracker.
+
+    This module does not modify Scanner or Tracker state
+    except by calling the tracker's public register_signal().
+    """
+
+    def __init__(self, tracker, logger=None):
+        if tracker is None:
+            raise ValueError("A SignalTracker instance is required.")
+
+        if not callable(getattr(tracker, "register_signal", None)):
+            raise TypeError(
+                "Tracker must expose register_signal()."
+            )
+
+        self.tracker = tracker
+        self.logger = logger or LOGGER
+
+    @staticmethod
+    def to_tracker_payload(signal: Any) -> dict[str, Any]:
+        symbol = str(
+            _get(signal, "symbol", default="")
+        ).strip().upper()
+
+        if not symbol.endswith("USDT"):
+            raise SignalTrackerAdapterError(
+                "Only Binance Spot USDT signals are accepted."
+            )
+
+        signal_type = str(
+            _plain(_get(signal, "signal_type", default=""))
+        ).strip().upper()
+
+        direction = _plain(
+            _get(signal, "direction", "side", default=None)
+        )
+
+        if direction is None:
+            if signal_type not in APPROVED_SIGNAL_TYPES:
+                raise SignalTrackerAdapterError(
+                    "Signal type is not an approved BUY signal."
+                )
+            direction = "BUY"
+
+        direction = str(direction).strip().upper()
+
+        if direction not in {"BUY", "LONG"}:
+            raise SignalTrackerAdapterError(
+                "Only Spot BUY signals are accepted."
+            )
+
+        if signal_type and signal_type not in APPROVED_SIGNAL_TYPES:
+            raise SignalTrackerAdapterError(
+                "Signal type is not approved."
+            )
+
+        signal_id = _get(signal, "signal_id", "id")
+
+        if signal_id is None or not str(signal_id).strip():
+            raise SignalTrackerAdapterError(
+                "A stable signal_id is required."
+            )
+
+        levels = _get(
+            signal,
+            "trade_levels",
+            "levels",
+            default=None,
+        )
+
+        if levels is None:
+            levels = signal
+
+        entry = _number(
+            _get(levels, "entry_price", "entry"),
+            "entry",
+        )
+
+        stop = _number(
+            _get(levels, "stop_loss", "stop", "sl"),
+            "stop_loss",
+        )
+
+        targets = _get(signal, "targets", default={})
+
+        t1_value = _get(
+            levels, "target_1", "t1",
+            default=_get(targets, "target_1", "t1",
+                         default=_get(signal, "target_1", "t1")),
+        )
+        t2_value = _get(
+            levels, "target_2", "t2",
+            default=_get(targets, "target_2", "t2",
+                         default=_get(signal, "target_2", "t2")),
+        )
+        t3_value = _get(
+            levels, "target_3", "t3",
+            default=_get(targets, "target_3", "t3",
+                         default=_get(signal, "target_3", "t3")),
+        )
+
+        t1 = _number(t1_value, "target_1")
+        t2 = _number(t2_value, "target_2")
+        t3 = _number(t3_value, "target_3")
+
+        # SignalTracker requires strictly increasing targets.
+        if not stop < entry < t1 < t2 < t3:
+            raise SignalTrackerAdapterError(
+                "Invalid BUY price order. Required: "
+                "SL < Entry < T1 < T2 < T3."
+            )
+
+        created_at = _plain(
+            _get(signal, "created_at", "timestamp")
+        )
+
+        expiry_at = _plain(
+            _get(signal, "expires_at", "expiry_at")
+        )
+
+        strategy = _plain(
+            _get(signal, "strategy", default="UNKNOWN")
+        )
+
+        timeframe = _plain(
+            _get(signal, "timeframe", default="UNKNOWN")
+        )
+
+        return {
+            "signal_id": str(signal_id),
+            "symbol": symbol,
+            "direction": "BUY",
+            "entry": entry,
+            "stop_loss": stop,
+            "target_1": t1,
+            "target_2": t2,
+            "target_3": t3,
+            "strategy": str(strategy),
+            "timeframe": str(timeframe),
+            "created_at": created_at,
+            "expiry_at": expiry_at,
+        }
+
+    def register_signal(self, signal: Any) -> dict[str, Any]:
+        try:
+            payload = self.to_tracker_payload(signal)
+            result = self.tracker.register_signal(payload)
+
+            if not isinstance(result, dict):
+                raise SignalTrackerAdapterError(
+                    "Tracker returned an invalid registration result."
+                )
+
+            if result.get("success") is not True:
+                raise SignalTrackerAdapterError(
+                    "Tracker did not confirm signal registration."
+                )
+
+            return {
+                "success": True,
+                "duplicate": bool(result.get("duplicate", False)),
+                "signal_id": payload["signal_id"],
+                "error": None,
+            }
+
+        except Exception as exc:
+            self.logger.exception(
+                "Signal tracking registration failed."
+            )
+
+            return {
+                "success": False,
+                "duplicate": False,
+                "signal_id": str(
+                    _get(signal, "signal_id", default="")
+                ),
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    def register_signals(self, signals: list[Any]) -> dict[str, Any]:
+        report = {
+            "success": True,
+            "total": 0,
+            "registered": 0,
+            "duplicates": 0,
+            "failed": 0,
+            "results": [],
+        }
+
+        if not isinstance(signals, (list, tuple)):
+            return {
+                **report,
+                "success": False,
+                "failed": 1,
+                "error": "signals must be a list or tuple.",
+            }
+
+        report["total"] = len(signals)
+
+        for signal in signals:
+            result = self.register_signal(signal)
+            report["results"].append(result)
+
+            if not result["success"]:
+                report["failed"] += 1
+                report["success"] = False
+            elif result["duplicate"]:
+                report["duplicates"] += 1
+            else:
+                report["registered"] += 1
+
+        return report
+
+    def track_scan_result(self, scan_result: Any) -> dict[str, Any]:
+        success = _get(scan_result, "success", default=False)
+
+        if success is not True:
+            return {
+                "success": False,
+                "skipped": True,
+                "reason": "Scanner result was not successful.",
+                "registered": 0,
+                "duplicates": 0,
+                "failed": 0,
+            }
+
+        signals = _get(
+            scan_result,
+            "final_signals",
+            default=[],
+        )
+
+        if not isinstance(signals, (list, tuple)):
+            return {
+                "success": False,
+                "skipped": True,
+                "reason": "final_signals is not a list.",
+                "registered": 0,
+                "duplicates": 0,
+                "failed": 1,
+            }
+
+        return self.register_signals(list(signals))
+
+
+class TrackedScanner:
+    """
+    Non-blocking composition wrapper.
+
+    Scanner result is returned unchanged even if tracking fails.
+    """
+
+    def __init__(
+        self,
+        scanner,
+        tracker_adapter: SignalTrackerAdapter,
+        logger=None,
+    ):
+        if not callable(getattr(scanner, "scan_once", None)):
+            raise TypeError("scanner must expose scan_once().")
+
+        self.scanner = scanner
+        self.tracker_adapter = tracker_adapter
+        self.logger = logger or LOGGER
+
+    def scan_once(self, *args, **kwargs):
+        result = self.scanner.scan_once(*args, **kwargs)
+
+        try:
+            tracking_report = (
+                self.tracker_adapter.track_scan_result(result)
+            )
+
+            self.logger.info(
+                "Signal tracking report: %s",
+                tracking_report,
+            )
+
+        except Exception:
+            # Tracking must never replace or block scanner result.
+            self.logger.exception(
+                "Non-blocking tracker integration failed."
+            )
+
+        return result
