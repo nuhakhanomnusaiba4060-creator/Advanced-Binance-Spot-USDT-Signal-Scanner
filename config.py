@@ -2,7 +2,7 @@
 """
 File: config.py
 Project: Binance Spot USDT Smart Signal Scanner V4
-Version: 4.0.0
+Version: 4.0.1
 Formula: Seven-Layer Balanced Edition (100 Points)
 Python: 3.11+
 
@@ -21,13 +21,19 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from canonical_paths import (
+    CANONICAL_PATHS,
+    SIGNAL_HISTORY_PATH,
+    SIGNAL_ANALYTICS_PATH,
+)
+
 
 # ============================================================
 # PROJECT INFORMATION
 # ============================================================
 
 PROJECT_NAME = "Binance Spot USDT Smart Signal Scanner"
-PROJECT_VERSION = "4.0.0"
+PROJECT_VERSION = "4.0.1"
 FORMULA_VERSION = "4.0"
 PYTHON_VERSION = "3.11+"
 
@@ -58,7 +64,6 @@ HTTP_RETRY_DELAY_SECONDS = 1.5
 KLINE_LIMIT = 300
 ORDERBOOK_LIMIT = 100
 
-# Only completed candles may be used for signal generation.
 USE_CLOSED_CANDLES_ONLY = True
 
 
@@ -91,7 +96,6 @@ STRATEGIES = {
     },
 }
 
-# Both strategies receive equal strategic importance.
 SCALP_STRATEGY_WEIGHT = 50
 SWING_STRATEGY_WEIGHT = 50
 
@@ -113,8 +117,6 @@ SCORING_WEIGHTS = {
 
 MAX_TOTAL_SCORE = 100
 
-# Balanced classification thresholds.
-# Final signal validation must also pass risk and market checks.
 SIGNAL_THRESHOLDS = {
     "STRONG_BUY": 75,
     "EXCELLENT_BUY": 85,
@@ -200,14 +202,12 @@ STRATEGY_FILTERS = {
 # ============================================================
 
 RISK_CONFIG = {
-    # Percentage of available capital risked per trade.
     "risk_per_trade_percent": 1.0,
     "maximum_risk_per_trade_percent": 1.0,
 
     "maximum_open_positions": 3,
     "maximum_signals_per_scan": 3,
 
-    # Balanced starting threshold; must be validated by backtesting.
     "minimum_net_risk_reward_ratio": 1.50,
 
     "minimum_stop_loss_percent": 0.30,
@@ -225,7 +225,6 @@ RISK_CONFIG = {
 # ============================================================
 
 EXECUTION_COSTS = {
-    # Default assumptions. Actual account fees may differ.
     "spot_fee_percent_per_side": 0.10,
     "estimated_slippage_percent_per_side": 0.05,
 
@@ -297,7 +296,6 @@ SCANNER_CONFIG = {
 TELEGRAM_CONFIG = {
     "enabled": True,
 
-    # Configure these in GitHub Actions Secrets.
     "bot_token": os.getenv("TELEGRAM_BOT_TOKEN", ""),
     "chat_id": os.getenv("TELEGRAM_CHAT_ID", ""),
 
@@ -324,27 +322,23 @@ CAPITAL_CONFIG = {
 # CANONICAL DATA PATHS
 # ============================================================
 
-# One shared source of truth for signal history.
-# Tracker and Analytics should use the same path.
+# canonical_paths.py is the single source of truth.
+# Tracker and Analytics must use the same canonical paths.
+# Relative paths are resolved against the project root.
+# Existing files are not moved, overwritten, or deleted here.
 
-SIGNAL_HISTORY_FILE = (
-    os.getenv("SIGNAL_HISTORY_FILE", "").strip()
-    or "signal_history.json"
-)
+SIGNAL_HISTORY_PATH = CANONICAL_PATHS.history_file
+SIGNAL_ANALYTICS_PATH = CANONICAL_PATHS.analytics_file
 
-# Analytics output is separate from source history.
-SIGNAL_ANALYTICS_FILE = (
-    os.getenv("SIGNAL_ANALYTICS_FILE", "").strip()
-    or "signal_analytics.json"
-)
+# Keep string aliases for compatibility with existing modules.
+SIGNAL_HISTORY_FILE = str(SIGNAL_HISTORY_PATH)
+SIGNAL_ANALYTICS_FILE = str(SIGNAL_ANALYTICS_PATH)
 
 DATA_CONFIG = {
-    # Other project data directories.
     "data_directory": "data",
     "logs_directory": "logs",
     "reports_directory": "reports",
 
-    # Canonical Root-level files.
     "signal_history_file": SIGNAL_HISTORY_FILE,
     "signal_analytics_file": SIGNAL_ANALYTICS_FILE,
 
@@ -444,8 +438,7 @@ def validate_config() -> ConfigValidation:
         )
 
     if (
-        RISK_CONFIG["minimum_stop_loss_percent"]
-        <= 0
+        RISK_CONFIG["minimum_stop_loss_percent"] <= 0
         or RISK_CONFIG["maximum_stop_loss_percent"]
         < RISK_CONFIG["minimum_stop_loss_percent"]
     ):
@@ -495,6 +488,13 @@ def validate_config() -> ConfigValidation:
             )
 
     # Canonical path validation.
+    try:
+        CANONICAL_PATHS.validate()
+    except (ValueError, OSError) as exc:
+        errors.append(
+            f"Canonical data path validation failed: {exc}"
+        )
+
     if not SIGNAL_HISTORY_FILE.strip():
         errors.append(
             "Signal history file path cannot be empty."
@@ -505,10 +505,7 @@ def validate_config() -> ConfigValidation:
             "Signal analytics file path cannot be empty."
         )
 
-    if (
-        SIGNAL_HISTORY_FILE
-        == SIGNAL_ANALYTICS_FILE
-    ):
+    if SIGNAL_HISTORY_PATH == SIGNAL_ANALYTICS_PATH:
         errors.append(
             "History and Analytics must use separate files."
         )
