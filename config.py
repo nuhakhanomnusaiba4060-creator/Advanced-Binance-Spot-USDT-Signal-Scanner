@@ -12,6 +12,7 @@ Purpose:
 - Balanced Scalp and Short-term Swing strategies.
 - Seven-layer weighted scoring.
 - Fee and slippage-aware risk configuration.
+- Canonical History and Analytics data paths.
 - No Futures, Margin, or Short Selling.
 """
 
@@ -320,16 +321,32 @@ CAPITAL_CONFIG = {
 
 
 # ============================================================
-# DATA STORAGE
+# CANONICAL DATA PATHS
 # ============================================================
 
+# One shared source of truth for signal history.
+# Tracker and Analytics should use the same path.
+
+SIGNAL_HISTORY_FILE = (
+    os.getenv("SIGNAL_HISTORY_FILE", "").strip()
+    or "signal_history.json"
+)
+
+# Analytics output is separate from source history.
+SIGNAL_ANALYTICS_FILE = (
+    os.getenv("SIGNAL_ANALYTICS_FILE", "").strip()
+    or "signal_analytics.json"
+)
+
 DATA_CONFIG = {
+    # Other project data directories.
     "data_directory": "data",
     "logs_directory": "logs",
     "reports_directory": "reports",
 
-    "signal_history_file": "data/signal_history.json",
-    "signal_analytics_file": "data/signal_analytics.json",
+    # Canonical Root-level files.
+    "signal_history_file": SIGNAL_HISTORY_FILE,
+    "signal_analytics_file": SIGNAL_ANALYTICS_FILE,
 
     "backup_enabled": True,
 }
@@ -348,52 +365,163 @@ class ConfigValidation:
 def validate_config() -> ConfigValidation:
     errors: list[str] = []
 
+    # Spot-only restrictions.
     if TRADING_MODE != "SPOT_ONLY":
-        errors.append("Only SPOT_ONLY mode is permitted.")
+        errors.append(
+            "Only SPOT_ONLY mode is permitted."
+        )
 
-    if ENABLE_FUTURES or ENABLE_MARGIN or ENABLE_SHORT_SELLING:
-        errors.append("Futures, Margin and Short Selling must remain disabled.")
+    if (
+        ENABLE_FUTURES
+        or ENABLE_MARGIN
+        or ENABLE_SHORT_SELLING
+    ):
+        errors.append(
+            "Futures, Margin and Short Selling must remain disabled."
+        )
 
+    if MARKET_FILTERS["quote_asset"] != "USDT":
+        errors.append(
+            "Only USDT quote pairs are permitted."
+        )
+
+    if not MARKET_FILTERS["spot_trading_only"]:
+        errors.append(
+            "Spot trading restriction must remain enabled."
+        )
+
+    # Scoring validation.
     if sum(SCORING_WEIGHTS.values()) != MAX_TOTAL_SCORE:
-        errors.append("Seven-layer scoring weights must total 100.")
+        errors.append(
+            "Seven-layer scoring weights must total 100."
+        )
 
-    if SCALP_STRATEGY_WEIGHT + SWING_STRATEGY_WEIGHT != 100:
-        errors.append("Scalp and Swing weights must total 100.")
+    if (
+        SCALP_STRATEGY_WEIGHT
+        + SWING_STRATEGY_WEIGHT
+        != 100
+    ):
+        errors.append(
+            "Scalp and Swing weights must total 100."
+        )
 
     if not SCALP_ENABLED and not SWING_ENABLED:
-        errors.append("At least one strategy must be enabled.")
+        errors.append(
+            "At least one strategy must be enabled."
+        )
 
+    if not (
+        0 <= SIGNAL_THRESHOLDS["STRONG_BUY"]
+        <= SIGNAL_THRESHOLDS["EXCELLENT_BUY"]
+        <= MAX_TOTAL_SCORE
+    ):
+        errors.append(
+            "Invalid signal classification thresholds."
+        )
+
+    # Risk validation.
     risk = RISK_CONFIG["risk_per_trade_percent"]
-    maximum_risk = RISK_CONFIG["maximum_risk_per_trade_percent"]
+    maximum_risk = RISK_CONFIG[
+        "maximum_risk_per_trade_percent"
+    ]
 
     if risk <= 0 or risk > maximum_risk:
-        errors.append("Invalid risk_per_trade_percent.")
+        errors.append(
+            "Invalid risk_per_trade_percent."
+        )
 
     if maximum_risk > 1.0:
-        errors.append("Maximum risk per trade cannot exceed 1%.")
+        errors.append(
+            "Maximum risk per trade cannot exceed 1%."
+        )
 
-    if RISK_CONFIG["minimum_net_risk_reward_ratio"] <= 0:
-        errors.append("Minimum net risk/reward ratio must be positive.")
+    if (
+        RISK_CONFIG["minimum_net_risk_reward_ratio"]
+        <= 0
+    ):
+        errors.append(
+            "Minimum net risk/reward ratio must be positive."
+        )
 
+    if (
+        RISK_CONFIG["minimum_stop_loss_percent"]
+        <= 0
+        or RISK_CONFIG["maximum_stop_loss_percent"]
+        < RISK_CONFIG["minimum_stop_loss_percent"]
+    ):
+        errors.append(
+            "Invalid stop-loss percentage configuration."
+        )
+
+    # Capital validation.
     if CAPITAL_CONFIG["capital_usdt"] <= 0:
-        errors.append("Capital must be greater than zero.")
+        errors.append(
+            "Capital must be greater than zero."
+        )
 
+    # Network validation.
     if HTTP_TIMEOUT_SECONDS <= 0:
-        errors.append("HTTP timeout must be positive.")
+        errors.append(
+            "HTTP timeout must be positive."
+        )
 
+    if HTTP_MAX_RETRIES < 0:
+        errors.append(
+            "HTTP retries cannot be negative."
+        )
+
+    if KLINE_LIMIT < 1 or ORDERBOOK_LIMIT < 1:
+        errors.append(
+            "Market data limits must be positive."
+        )
+
+    # Strategy validation.
     for strategy_name, filters in STRATEGY_FILTERS.items():
-        if filters["rsi_minimum"] >= filters["rsi_maximum"]:
-            errors.append(f"Invalid RSI range for {strategy_name}.")
+        if (
+            filters["rsi_minimum"]
+            >= filters["rsi_maximum"]
+        ):
+            errors.append(
+                f"Invalid RSI range for {strategy_name}."
+            )
 
     for strategy_name, strategy in STRATEGIES.items():
-        if strategy["enabled"] and not strategy["timeframes"]:
-            errors.append(f"No timeframes configured for {strategy_name}.")
+        if (
+            strategy["enabled"]
+            and not strategy["timeframes"]
+        ):
+            errors.append(
+                f"No timeframes configured for {strategy_name}."
+            )
+
+    # Canonical path validation.
+    if not SIGNAL_HISTORY_FILE.strip():
+        errors.append(
+            "Signal history file path cannot be empty."
+        )
+
+    if not SIGNAL_ANALYTICS_FILE.strip():
+        errors.append(
+            "Signal analytics file path cannot be empty."
+        )
+
+    if (
+        SIGNAL_HISTORY_FILE
+        == SIGNAL_ANALYTICS_FILE
+    ):
+        errors.append(
+            "History and Analytics must use separate files."
+        )
 
     return ConfigValidation(
         valid=not errors,
         errors=tuple(errors),
     )
 
+
+# ============================================================
+# CONFIGURATION SUMMARY
+# ============================================================
 
 def get_config_summary() -> dict:
     return {
@@ -402,17 +530,32 @@ def get_config_summary() -> dict:
         "formula": FORMULA_VERSION,
         "market": TRADING_MARKET,
         "mode": TRADING_MODE,
+
         "scalp_enabled": SCALP_ENABLED,
         "swing_enabled": SWING_ENABLED,
+
         "maximum_score": MAX_TOTAL_SCORE,
         "scoring_weights": SCORING_WEIGHTS.copy(),
         "signal_thresholds": SIGNAL_THRESHOLDS.copy(),
+
         "risk_per_trade_percent": RISK_CONFIG[
             "risk_per_trade_percent"
         ],
+
+        "minimum_net_risk_reward_ratio": RISK_CONFIG[
+            "minimum_net_risk_reward_ratio"
+        ],
+
         "capital_usdt": CAPITAL_CONFIG["capital_usdt"],
+
+        "signal_history_file": SIGNAL_HISTORY_FILE,
+        "signal_analytics_file": SIGNAL_ANALYTICS_FILE,
     }
 
+
+# ============================================================
+# DIRECT CONFIGURATION CHECK
+# ============================================================
 
 if __name__ == "__main__":
     result = validate_config()
@@ -420,7 +563,9 @@ if __name__ == "__main__":
     if result.valid:
         print("V4 CONFIGURATION: VALID")
         print(get_config_summary())
+
     else:
         print("V4 CONFIGURATION: INVALID")
+
         for error in result.errors:
             print(f"ERROR: {error}")
