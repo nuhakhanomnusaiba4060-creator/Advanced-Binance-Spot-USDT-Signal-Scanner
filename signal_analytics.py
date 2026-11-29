@@ -2,7 +2,7 @@
 """
 File: signal_analytics.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.0
+Version: 4.0.1
 
 Purpose:
 - Analyze signal_history.json.
@@ -17,6 +17,8 @@ Important:
 - Target touch is not a confirmed sell execution.
 - No fabricated realized PNL.
 - No Futures. No Margin. No order execution.
+- Analytics snapshot uses history updated_at by default.
+- No silent current-time fallback.
 """
 
 from __future__ import annotations
@@ -36,7 +38,7 @@ from typing import Any, Optional
 
 LOGGER = logging.getLogger(__name__)
 
-FILE_VERSION = "4.0.0"
+FILE_VERSION = "4.0.1"
 SCHEMA_VERSION = 1
 
 DECISIVE_OUTCOMES = {
@@ -636,38 +638,50 @@ class SignalAnalytics:
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
 
-        snapshot_time = (
-            self._parse_time(now)
-            if now is not None
-            else self._now()
-        )
+        # Load source first. The source timestamp is the
+        # default snapshot reference when explicit now is absent.
+        source = self.load_history()
 
+        if now is not None:
+            snapshot_time = self._parse_time(now)
+            snapshot_time_source = "explicit"
+        else:
+            snapshot_time = self._parse_time(
+                source.get("source_updated_at")
+            )
+            snapshot_time_source = "history_updated_at"
+
+        # Never silently use the machine's current time.
         if snapshot_time is None:
             raise AnalyticsError(
-                "Invalid analytics snapshot timestamp."
+                "Cannot determine a reliable analytics snapshot. "
+                "Provide a valid explicit 'now' value or ensure "
+                "signal_history.json contains a valid updated_at "
+                "timestamp. Current-time fallback is disabled."
             )
-
-        source = self.load_history()
 
         signals = self.normalize_signals(
             source["signals"]
         )
+
+        # Exclude every signal created after the snapshot.
+        snapshot_signals = [
+            signal
+            for signal in signals
+            if signal["created_at"] <= snapshot_time
+        ]
 
         window_start = snapshot_time - timedelta(
             hours=self.window_hours
         )
 
         recent_signals = self._select_window(
-            signals,
+            snapshot_signals,
             window_start,
             snapshot_time,
         )
 
-        all_time_signals = [
-            signal
-            for signal in signals
-            if signal["created_at"] <= snapshot_time
-        ]
+        all_time_signals = snapshot_signals
 
         recent_stats = self._calculate_statistics(
             recent_signals
@@ -693,11 +707,14 @@ class SignalAnalytics:
             "source": {
                 "file": self.history_file.name,
                 "updated_at": source["source_updated_at"],
+                "snapshot_timestamp": self._iso(snapshot_time),
+                "snapshot_timestamp_source": snapshot_time_source,
                 "schema_version": source[
                     "source_schema_version"
                 ],
                 "signals_read": len(source["signals"]),
                 "valid_unique_signals": len(signals),
+                "signals_in_snapshot": len(snapshot_signals),
             },
 
             "last_24h": {
@@ -745,6 +762,11 @@ class SignalAnalytics:
                 "entry_touch_means_fill": False,
                 "estimated_pnl_reported_as_realized": False,
                 "unknown_or_missing_data_fabricated": False,
+                "history_updated_at_used_as_default_snapshot": (
+                    snapshot_time_source == "history_updated_at"
+                ),
+                "current_time_fallback_used": False,
+                "future_signals_excluded": True,
             },
         }
 
