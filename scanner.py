@@ -2,7 +2,7 @@
 """
 File: scanner.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.1
+Version: 4.0.2
 Python: 3.11+
 
 Sequential, fail-closed scanner orchestration.
@@ -111,7 +111,7 @@ class ScannerError(Exception):
 
 class Scanner:
 
-    VERSION = "4.0.1"
+    VERSION = "4.0.2"
 
     REQUIRED_STAGES = (
         "fetch_market",
@@ -152,6 +152,11 @@ class Scanner:
         "trading_mode": "SPOT",
         "quote_asset": "USDT",
         "allowed_direction": "BUY",
+    }
+
+    APPROVED_SIGNAL_TYPES = {
+        "STRONG BUY",
+        "EXCELLENT BUY",
     }
 
     def __init__(
@@ -270,6 +275,138 @@ class Scanner:
 
         if callable(method):
             method(message)
+
+    # --------------------------------------------------
+    # Signal normalization and final safety filter
+    # --------------------------------------------------
+
+    @staticmethod
+    def _read_signal_field(
+        signal: Any,
+        field_name: str,
+        fallback: Any = None,
+    ) -> Any:
+
+        if isinstance(signal, dict):
+            return signal.get(field_name, fallback)
+
+        return getattr(
+            signal,
+            field_name,
+            fallback,
+        )
+
+    @staticmethod
+    def _normalize_enum_value(value: Any) -> Any:
+
+        return getattr(
+            value,
+            "value",
+            value,
+        )
+
+    def _filter_approved_signals(
+        self,
+        ranked_signals: list[Any],
+        warnings: list[str],
+    ) -> list[Any]:
+
+        safe_signals = []
+
+        for signal in ranked_signals:
+
+            direction = self._read_signal_field(
+                signal,
+                "direction",
+                self._read_signal_field(
+                    signal,
+                    "side",
+                    None,
+                ),
+            )
+
+            signal_type = self._read_signal_field(
+                signal,
+                "signal_type",
+                None,
+            )
+
+            symbol = self._read_signal_field(
+                signal,
+                "symbol",
+                None,
+            )
+
+            direction = self._normalize_enum_value(
+                direction
+            )
+
+            signal_type = self._normalize_enum_value(
+                signal_type
+            )
+
+            normalized_direction = (
+                str(direction).strip().upper()
+                if direction is not None
+                else None
+            )
+
+            normalized_type = (
+                str(signal_type).strip().upper()
+                if signal_type is not None
+                else None
+            )
+
+            # TradingSignal models may not contain a
+            # direction/side field. In that case, infer
+            # BUY only from an explicitly approved type.
+            if normalized_direction is None:
+
+                if normalized_type in self.APPROVED_SIGNAL_TYPES:
+                    normalized_direction = "BUY"
+
+            # Reject every direction except BUY/LONG.
+            if normalized_direction not in {
+                "BUY",
+                "LONG",
+            }:
+
+                warnings.append(
+                    "A non-BUY or unidentified ranked "
+                    "candidate was excluded."
+                )
+
+                continue
+
+            # Reject unidentified or non-USDT symbols.
+            if (
+                not isinstance(symbol, str)
+                or not symbol.strip()
+                or not symbol.strip().upper().endswith("USDT")
+            ):
+
+                warnings.append(
+                    "A non-USDT or unidentified ranked "
+                    "candidate was excluded."
+                )
+
+                continue
+
+            # If signal_type exists, it must be approved.
+            if (
+                normalized_type is not None
+                and normalized_type not in self.APPROVED_SIGNAL_TYPES
+            ):
+
+                warnings.append(
+                    "An unapproved signal type was excluded."
+                )
+
+                continue
+
+            safe_signals.append(signal)
+
+        return safe_signals[:self.max_signals]
 
     # --------------------------------------------------
     # Stage output validation
@@ -543,59 +680,12 @@ class Scanner:
 
                 ranked = context["ranked_signals"]
 
-                safe_signals = []
-
-                # Final fail-closed Spot BUY-only screening.
-                for signal in ranked:
-
-                    if isinstance(signal, dict):
-
-                        direction = signal.get(
-                            "direction",
-                            signal.get("side"),
-                        )
-
-                        symbol = signal.get("symbol")
-
-                    else:
-
-                        direction = getattr(
-                            signal,
-                            "direction",
-                            getattr(signal, "side", None),
-                        )
-
-                        symbol = getattr(
-                            signal,
-                            "symbol",
-                            None,
-                        )
-
-                    if str(direction).upper() != "BUY":
-
-                        warnings.append(
-                            "A non-BUY ranked candidate was excluded."
-                        )
-
-                        continue
-
-                    if (
-                        not isinstance(symbol, str)
-                        or not symbol.upper().endswith("USDT")
-                    ):
-
-                        warnings.append(
-                            "A non-USDT or unidentified ranked "
-                            "candidate was excluded."
-                        )
-
-                        continue
-
-                    safe_signals.append(signal)
-
-                context["ranked_signals"] = safe_signals[
-                    :self.max_signals
-                ]
+                context["ranked_signals"] = (
+                    self._filter_approved_signals(
+                        ranked,
+                        warnings,
+                    )
+                )
 
                 if not context["ranked_signals"]:
                     status = "NO_APPROVED_SIGNALS"
