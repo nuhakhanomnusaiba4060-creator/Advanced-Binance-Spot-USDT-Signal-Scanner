@@ -536,4 +536,3 @@ def rank_signals(
     return SignalRanker(
         max_signals=max_signals
     ).rank(candidates)
-।
