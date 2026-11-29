@@ -1,0 +1,67 @@
+
+name: V4 Signal Analytics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v4-signal-analytics
+  cancel-in-progress: false
+
+jobs:
+  analytics-preflight:
+    name: Analytics Preflight and Data Archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validate analytics modules
+        run: |
+          python -m py_compile signal_tracker.py
+          python -m py_compile signal_analytics.py
+          python -m py_compile performance_metrics.py
+
+      - name: Check analytics data files
+        shell: bash
+        run: |
+          echo "Checking analytics data files..."
+
+          if [ -f signal_history.json ]; then
+            echo "Signal history file found."
+          else
+            echo "Signal history file not found yet."
+          fi
+
+          if [ -f signal_analytics.json ]; then
+            echo "Analytics snapshot found."
+          else
+            echo "Analytics snapshot not found yet."
+          fi
+
+      - name: Archive available analytics data
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v4-analytics-data
+          path: |
+            signal_history.json
+            signal_analytics.json
+          if-no-files-found: ignore
+          retention-days: 7
