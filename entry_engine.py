@@ -2,296 +2,668 @@
 """
 File: entry_engine.py
 System: Binance Spot Smart Signal Scanner V4
-Code Version: 4.0.0
-Formula Version: 4.0
+Version: 4.0.1
+Formula Version: 4.0.1
 Python: 3.11+
 
 Purpose:
-- Identify potential Spot BUY entry setups.
-- Evaluate support bounce, breakout retest and EMA pullback.
-- Calculate entry zone, invalidation and preliminary targets.
-- Estimate entry quality.
-- Reject poor or unconfirmed entries.
+- Generate Spot BUY entry plans for SCALP and SWING.
+- Use closed candles only.
+- Calculate EMA20, EMA50, ATR and market structure.
+- Build entry zones, stop loss and T1/T2/T3.
+- Calculate risk and reward/risk ratios.
+- Provide a stable EntryPlan interface for RiskManager.
 
-Spot only:
-- BUY setups only.
-- No short selling.
-- No futures or margin.
+Dependencies:
+- Python standard library only.
 
 Important:
-- This module does not execute trades.
-- Stop loss and targets are preliminary.
-- Final risk validation belongs to risk_manager.py.
+- This module does NOT execute trades.
+- This module does NOT use Futures or Margin.
+- Input candles should be Binance Spot candles.
 """
 
 from __future__ import annotations
 
-import math
+from dataclasses import dataclass, asdict
+from math import isfinite
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from dataclasses import dataclass
-from typing import Any, Optional
 
+# ============================================================
+# DATA MODEL
+# ============================================================
 
 @dataclass(frozen=True)
 class EntryPlan:
     symbol: str
     timeframe: str
-
     valid: bool
     status: str
     setup_type: str
 
     current_price: float
+    entry_price: float
+    entry_zone_low: float
+    entry_zone_high: float
 
-    entry_price: Optional[float]
-    entry_zone_low: Optional[float]
-    entry_zone_high: Optional[float]
+    stop_loss: float
+    target_1: float
+    target_2: float
+    target_3: float
 
-    stop_loss: Optional[float]
+    risk_percent: float
+    reward_risk_1: float
+    reward_risk_2: float
+    reward_risk_3: float
 
-    target_1: Optional[float]
-    target_2: Optional[float]
-    target_3: Optional[float]
+    atr: float
+    atr_percent: float
 
-    risk_percent: Optional[float]
-    reward_risk_1: Optional[float]
-    reward_risk_2: Optional[float]
-    reward_risk_3: Optional[float]
+    nearest_support: float
+    nearest_resistance: float
 
-    atr: Optional[float]
-    atr_percent: Optional[float]
+    ema20: float
+    ema50: float
 
-    nearest_support: Optional[float]
-    nearest_resistance: Optional[float]
-
-    ema20: Optional[float]
-    ema50: Optional[float]
-
-    entry_quality_score: float
+    entry_quality_score: int
     confirmation_count: int
 
-    reasons: tuple[str, ...]
-    warnings: tuple[str, ...]
+    reasons: Tuple[str, ...]
+    warnings: Tuple[str, ...]
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            name: getattr(self, name)
-            for name in self.__dataclass_fields__
-        }
-
-
-class EntryEngine:
-    """
-    Spot BUY entry analysis.
-
-    analyze() accepts:
-
-    symbol:
-        Trading pair, e.g. BTCUSDT.
-
-    candles:
-        Closed Candle objects, dictionaries or Binance kline rows.
-
-    current_price:
-        Current market price.
-
-    technical:
-        Optional TechnicalAnalysisResult-like object or dictionary.
-
-    structure:
-        Optional StructureAnalysisResult-like object or dictionary.
-
-    timeframe:
-        Analysis timeframe, e.g. 15m or 1h.
-
-    The engine is intentionally conservative:
-    incomplete data cannot produce a valid entry.
-    """
-
-    VERSION = "4.0.0"
-
-    MIN_CANDLES = 30
-    ATR_PERIOD = 14
-
-    MAX_ENTRY_DISTANCE_ATR = 1.5
-    MIN_STOP_DISTANCE_PERCENT = 0.25
-    MAX_STOP_DISTANCE_PERCENT = 5.0
-
-    MIN_ENTRY_QUALITY = 60.0
-
-    TARGET_R_MULTIPLES = (1.0, 1.5, 2.0)
-
-    def __init__(
-        self,
-        min_entry_quality: float = 60.0,
-        max_entry_distance_atr: float = 1.5,
-        max_stop_distance_percent: float = 5.0,
-    ) -> None:
-
-        self.min_entry_quality = float(min_entry_quality)
-        self.max_entry_distance_atr = float(
-            max_entry_distance_atr
-        )
-        self.max_stop_distance_percent = float(
-            max_stop_distance_percent
-        )
-
-        self._validate_config()
-
-    def _validate_config(self) -> None:
-
-        values = {
-            "min_entry_quality": self.min_entry_quality,
-            "max_entry_distance_atr": (
-                self.max_entry_distance_atr
-            ),
-            "max_stop_distance_percent": (
-                self.max_stop_distance_percent
-            ),
-        }
-
-        for name, value in values.items():
-            if not math.isfinite(value):
-                raise ValueError(f"{name} must be finite.")
-
-        if not 0 <= self.min_entry_quality <= 100:
-            raise ValueError(
-                "min_entry_quality must be between 0 and 100."
-            )
-
-        if self.max_entry_distance_atr <= 0:
-            raise ValueError(
-                "max_entry_distance_atr must be positive."
-            )
-
-        if self.max_stop_distance_percent <= 0:
-            raise ValueError(
-                "max_stop_distance_percent must be positive."
-            )
-
-    @staticmethod
-    def _get(
-        obj: Any,
-        *names: str,
-        default: Any = None,
-    ) -> Any:
-
-        for name in names:
-            if isinstance(obj, dict):
-                if name in obj:
-                    return obj[name]
-
-            elif hasattr(obj, name):
-                return getattr(obj, name)
-
-        return default
-
-    @staticmethod
-    def _number(value: Any) -> Optional[float]:
-
-        if value is None or isinstance(value, bool):
-            return None
-
-        try:
-            result = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-
-        if not math.isfinite(result):
-            return None
-
+    def to_dict(self) -> Dict[str, Any]:
+        """Return a JSON-friendly dictionary."""
+        result = asdict(self)
+        result["reasons"] = list(self.reasons)
+        result["warnings"] = list(self.warnings)
         return result
 
-    def _extract_candles(
-        self,
-        candles: Any,
-    ) -> list[dict[str, float]]:
 
-        if not isinstance(candles, (list, tuple)):
+# ============================================================
+# ENTRY ENGINE
+# ============================================================
+
+class EntryEngine:
+    VERSION = "4.0.1"
+
+    MIN_CANDLES = 50
+    EMA_FAST = 20
+    EMA_SLOW = 50
+    ATR_PERIOD = 14
+
+    MIN_ENTRY_QUALITY = 60
+
+    MIN_STOP_PERCENT = 0.25
+    MAX_STOP_PERCENT = 5.00
+
+    # Target distances are based on initial price risk.
+    TARGET_R_MULTIPLIERS = (1.0, 1.5, 2.0)
+
+    # ATR-based stop distance.
+    SCALP_ATR_MULTIPLIER = 1.30
+    SWING_ATR_MULTIPLIER = 1.70
+
+    # Entry-zone width.
+    SCALP_ZONE_ATR = 0.20
+    SWING_ZONE_ATR = 0.30
+
+    SUPPORT_LOOKBACK = 30
+    RESISTANCE_LOOKBACK = 30
+
+    VALID_TIMEFRAMES = {
+        "5m", "15m", "30m", "1h", "4h"
+    }
+
+    # --------------------------------------------------------
+    # PUBLIC API
+    # --------------------------------------------------------
+
+    def analyze(
+        self,
+        symbol: str,
+        candles: Sequence[Any],
+        current_price: float,
+        technical: Optional[Any] = None,
+        structure: Optional[Any] = None,
+        timeframe: str = "15m",
+    ) -> EntryPlan:
+
+        symbol = str(symbol or "").upper().strip()
+        timeframe = str(timeframe or "15m").lower().strip()
+
+        price = self._safe_float(current_price)
+
+        if not symbol.endswith("USDT"):
+            return self._invalid_plan(
+                symbol, timeframe, price,
+                "শুধু Binance Spot USDT Pair অনুমোদিত"
+            )
+
+        if timeframe not in self.VALID_TIMEFRAMES:
+            return self._invalid_plan(
+                symbol, timeframe, price,
+                "অসমর্থিত Timeframe"
+            )
+
+        if price <= 0:
+            return self._invalid_plan(
+                symbol, timeframe, price,
+                "বর্তমান Price সঠিক নয়"
+            )
+
+        parsed = self._parse_candles(candles)
+
+        if len(parsed) < self.MIN_CANDLES:
+            return self._invalid_plan(
+                symbol, timeframe, price,
+                f"পর্যাপ্ত Candle নেই: প্রয়োজন {self.MIN_CANDLES}, পাওয়া {len(parsed)}"
+            )
+
+        closes = [c["close"] for c in parsed]
+        highs = [c["high"] for c in parsed]
+        lows = [c["low"] for c in parsed]
+
+        ema20 = self._ema(closes, self.EMA_FAST)
+        ema50 = self._ema(closes, self.EMA_SLOW)
+        atr = self._atr(parsed, self.ATR_PERIOD)
+
+        if ema20 <= 0 or ema50 <= 0 or atr <= 0:
+            return self._invalid_plan(
+                symbol, timeframe, price,
+                "EMA অথবা ATR হিসাব করা যায়নি"
+            )
+
+        atr_percent = (atr / price) * 100.0
+
+        support = self._nearest_support(
+            lows, price, self.SUPPORT_LOOKBACK
+        )
+
+        resistance = self._nearest_resistance(
+            highs, price, self.RESISTANCE_LOOKBACK
+        )
+
+        return self._build_plan(
+            symbol=symbol,
+            timeframe=timeframe,
+            price=price,
+            ema20=ema20,
+            ema50=ema50,
+            atr=atr,
+            atr_percent=atr_percent,
+            support=support,
+            resistance=resistance,
+            candles=parsed,
+            technical=technical,
+            structure=structure,
+        )
+
+    def evaluate(self, *args: Any, **kwargs: Any) -> EntryPlan:
+        """Compatibility alias."""
+        return self.analyze(*args, **kwargs)
+
+    # --------------------------------------------------------
+    # PLAN GENERATION
+    # --------------------------------------------------------
+
+    def _build_plan(
+        self,
+        symbol: str,
+        timeframe: str,
+        price: float,
+        ema20: float,
+        ema50: float,
+        atr: float,
+        atr_percent: float,
+        support: float,
+        resistance: float,
+        candles: List[Dict[str, float]],
+        technical: Optional[Any],
+        structure: Optional[Any],
+    ) -> EntryPlan:
+
+        reasons: List[str] = []
+        warnings: List[str] = []
+
+        is_scalp = timeframe in ("5m", "15m")
+        atr_multiplier = (
+            self.SCALP_ATR_MULTIPLIER
+            if is_scalp else self.SWING_ATR_MULTIPLIER
+        )
+
+        zone_multiplier = (
+            self.SCALP_ZONE_ATR
+            if is_scalp else self.SWING_ZONE_ATR
+        )
+
+        # ----------------------------------------------------
+        # TREND ANALYSIS
+        # ----------------------------------------------------
+
+        trend_score = 0
+
+        if ema20 > ema50:
+            trend_score += 20
+            reasons.append("EMA20, EMA50-এর উপরে")
+        else:
+            warnings.append("EMA20, EMA50-এর নিচে: Trend দুর্বল")
+
+        if price > ema20:
+            trend_score += 10
+            reasons.append("Price EMA20-এর উপরে")
+
+        if price > ema50:
+            trend_score += 10
+            reasons.append("Price EMA50-এর উপরে")
+
+        # ----------------------------------------------------
+        # CANDLE STRUCTURE
+        # ----------------------------------------------------
+
+        latest = candles[-1]
+        previous = candles[-2]
+
+        candle_score = 0
+
+        if latest["close"] > latest["open"]:
+            candle_score += 10
+            reasons.append("সর্বশেষ Closed Candle bullish")
+
+        if latest["close"] > previous["close"]:
+            candle_score += 5
+            reasons.append("Price আগের Candle-এর Close অতিক্রম করেছে")
+
+        # ----------------------------------------------------
+        # SUPPORT / RESISTANCE
+        # ----------------------------------------------------
+
+        structure_score = 0
+
+        if support > 0 and price > support:
+            distance = ((price - support) / price) * 100.0
+
+            if distance <= max(atr_percent * 2.0, 0.5):
+                structure_score += 15
+                reasons.append("নিকটবর্তী Support পাওয়া গেছে")
+
+        if resistance > 0 and resistance > price:
+            resistance_distance = (
+                (resistance - price) / price
+            ) * 100.0
+
+            if resistance_distance < atr_percent * 0.50:
+                warnings.append(
+                    "নিকটবর্তী Resistance-এর কারণে Upside সীমিত হতে পারে"
+                )
+            elif resistance_distance >= atr_percent:
+                structure_score += 10
+                reasons.append("Resistance পর্যন্ত পর্যাপ্ত জায়গা আছে")
+        else:
+            warnings.append("নিকটবর্তী Resistance নির্ভরযোগ্যভাবে পাওয়া যায়নি")
+
+        # ----------------------------------------------------
+        # MOMENTUM
+        # ----------------------------------------------------
+
+        momentum_score = 0
+
+        if latest["close"] > previous["close"]:
+            momentum_score += 5
+
+        if latest["high"] >= previous["high"]:
+            momentum_score += 5
+
+        # ----------------------------------------------------
+        # ENTRY PRICE AND ZONE
+        # ----------------------------------------------------
+
+        entry_price = price
+        zone_width = atr * zone_multiplier
+
+        entry_zone_low = max(
+            0.00000001,
+            entry_price - zone_width
+        )
+
+        entry_zone_high = entry_price + zone_width
+
+        # ----------------------------------------------------
+        # STOP LOSS
+        # ----------------------------------------------------
+
+        atr_stop_distance = atr * atr_multiplier
+
+        structural_stop = 0.0
+
+        if support > 0 and support < price:
+            # Keep a small buffer below support.
+            structural_stop = support - (atr * 0.15)
+
+        if structural_stop > 0:
+            raw_stop_distance = max(
+                atr_stop_distance,
+                price - structural_stop
+            )
+        else:
+            raw_stop_distance = atr_stop_distance
+
+        raw_risk_percent = (raw_stop_distance / price) * 100.0
+
+        if raw_risk_percent < self.MIN_STOP_PERCENT:
+            stop_distance = price * (
+                self.MIN_STOP_PERCENT / 100.0
+            )
+        else:
+            stop_distance = raw_stop_distance
+
+        risk_percent = (stop_distance / price) * 100.0
+
+        if risk_percent > self.MAX_STOP_PERCENT:
+            return self._invalid_plan(
+                symbol,
+                timeframe,
+                price,
+                "Stop Loss দূরত্ব সর্বোচ্চ অনুমোদিত সীমা অতিক্রম করেছে",
+                ema20=ema20,
+                ema50=ema50,
+                atr=atr,
+                atr_percent=atr_percent,
+                support=support,
+                resistance=resistance,
+            )
+
+        stop_loss = price - stop_distance
+
+        if stop_loss <= 0 or stop_loss >= entry_price:
+            return self._invalid_plan(
+                symbol, timeframe, price,
+                "Stop Loss Price সঠিক নয়",
+                ema20=ema20,
+                ema50=ema50,
+                atr=atr,
+                atr_percent=atr_percent,
+                support=support,
+                resistance=resistance,
+            )
+
+        # ----------------------------------------------------
+        # TARGETS
+        # ----------------------------------------------------
+
+        target_1 = entry_price + (
+            stop_distance * self.TARGET_R_MULTIPLIERS[0]
+        )
+
+        target_2 = entry_price + (
+            stop_distance * self.TARGET_R_MULTIPLIERS[1]
+        )
+
+        target_3 = entry_price + (
+            stop_distance * self.TARGET_R_MULTIPLIERS[2]
+        )
+
+        rr1 = (target_1 - entry_price) / stop_distance
+        rr2 = (target_2 - entry_price) / stop_distance
+        rr3 = (target_3 - entry_price) / stop_distance
+
+        # ----------------------------------------------------
+        # ENTRY QUALITY
+        # ----------------------------------------------------
+
+        confirmation_count = 0
+
+        if ema20 > ema50:
+            confirmation_count += 1
+
+        if price > ema20:
+            confirmation_count += 1
+
+        if latest["close"] > latest["open"]:
+            confirmation_count += 1
+
+        if latest["close"] > previous["close"]:
+            confirmation_count += 1
+
+        if support > 0 and price > support:
+            confirmation_count += 1
+
+        if resistance > price:
+            confirmation_count += 1
+
+        score = (
+            trend_score
+            + candle_score
+            + structure_score
+            + momentum_score
+        )
+
+        score = max(0, min(100, int(score)))
+
+        # ----------------------------------------------------
+        # OPTIONAL EXTERNAL CONFIRMATIONS
+        # ----------------------------------------------------
+
+        if technical is not None:
+            rsi = self._extract_number(
+                technical, ("rsi", "rsi_14", "RSI")
+            )
+
+            if rsi is not None:
+                if 45 <= rsi <= 70:
+                    score = min(100, score + 5)
+                    reasons.append("RSI BUY-এর জন্য গ্রহণযোগ্য")
+                elif rsi > 75:
+                    warnings.append("RSI অতিরিক্ত উচ্চ")
+
+                elif rsi < 35:
+                    warnings.append("RSI দুর্বল; Momentum যাচাই প্রয়োজন")
+
+        if structure is not None:
+            bullish = self._extract_bool(
+                structure,
+                ("bullish", "is_bullish", "bullish_structure")
+            )
+
+            if bullish is True:
+                score = min(100, score + 5)
+                reasons.append("Market Structure bullish")
+
+            elif bullish is False:
+                warnings.append("Market Structure bullish নয়")
+
+        score = max(0, min(100, score))
+
+        # ----------------------------------------------------
+        # FINAL VALIDATION
+        # ----------------------------------------------------
+
+        if ema20 <= ema50:
+            warnings.append(
+                "EMA20 < EMA50 হওয়ায় BUY Entry-তে অতিরিক্ত সতর্কতা প্রয়োজন"
+            )
+
+        if price < ema50:
+            warnings.append("Price EMA50-এর নিচে")
+
+        if confirmation_count < 3:
+            warnings.append("Bullish Confirmation কম")
+
+        if score < self.MIN_ENTRY_QUALITY:
+            return self._invalid_plan(
+                symbol,
+                timeframe,
+                price,
+                "Entry Quality Score ন্যূনতম সীমার নিচে",
+                ema20=ema20,
+                ema50=ema50,
+                atr=atr,
+                atr_percent=atr_percent,
+                support=support,
+                resistance=resistance,
+                score=score,
+                reasons=reasons,
+                warnings=warnings,
+            )
+
+        if ema20 <= ema50 and confirmation_count < 4:
+            return self._invalid_plan(
+                symbol,
+                timeframe,
+                price,
+                "দুর্বল Trend-এ যথেষ্ট Confirmation নেই",
+                ema20=ema20,
+                ema50=ema50,
+                atr=atr,
+                atr_percent=atr_percent,
+                support=support,
+                resistance=resistance,
+                score=score,
+                reasons=reasons,
+                warnings=warnings,
+            )
+
+        return EntryPlan(
+            symbol=symbol,
+            timeframe=timeframe,
+            valid=True,
+            status="VALID",
+            setup_type="SCALP" if is_scalp else "SWING",
+
+            current_price=price,
+            entry_price=entry_price,
+            entry_zone_low=entry_zone_low,
+            entry_zone_high=entry_zone_high,
+
+            stop_loss=stop_loss,
+            target_1=target_1,
+            target_2=target_2,
+            target_3=target_3,
+
+            risk_percent=risk_percent,
+            reward_risk_1=rr1,
+            reward_risk_2=rr2,
+            reward_risk_3=rr3,
+
+            atr=atr,
+            atr_percent=atr_percent,
+
+            nearest_support=support,
+            nearest_resistance=resistance,
+
+            ema20=ema20,
+            ema50=ema50,
+
+            entry_quality_score=score,
+            confirmation_count=confirmation_count,
+
+            reasons=tuple(reasons),
+            warnings=tuple(warnings),
+        )
+
+    # --------------------------------------------------------
+    # CANDLE PARSING
+    # --------------------------------------------------------
+
+    def _parse_candles(
+        self,
+        candles: Optional[Sequence[Any]]
+    ) -> List[Dict[str, float]]:
+
+        if not candles:
             return []
 
-        result = []
+        result: List[Dict[str, float]] = []
 
         for candle in candles:
 
-            if isinstance(candle, (list, tuple)):
-                if len(candle) < 6:
+            # Object or dictionary candle.
+            if isinstance(candle, dict):
+                is_closed = candle.get(
+                    "is_closed",
+                    candle.get("closed", True)
+                )
+
+                if is_closed is False:
                     continue
 
-                values = {
-                    "open": candle[1],
-                    "high": candle[2],
-                    "low": candle[3],
-                    "close": candle[4],
-                    "volume": candle[5],
-                    "is_closed": True,
-                }
+                open_price = self._safe_float(
+                    candle.get("open", candle.get("o"))
+                )
+                high = self._safe_float(
+                    candle.get("high", candle.get("h"))
+                )
+                low = self._safe_float(
+                    candle.get("low", candle.get("l"))
+                )
+                close = self._safe_float(
+                    candle.get("close", candle.get("c"))
+                )
+
+            elif isinstance(candle, (list, tuple)):
+                # Binance kline format:
+                # [open_time, open, high, low, close, volume, ...]
+                if len(candle) < 5:
+                    continue
+
+                open_price = self._safe_float(candle[1])
+                high = self._safe_float(candle[2])
+                low = self._safe_float(candle[3])
+                close = self._safe_float(candle[4])
 
             else:
-                values = {
-                    "open": self._get(candle, "open"),
-                    "high": self._get(candle, "high"),
-                    "low": self._get(candle, "low"),
-                    "close": self._get(candle, "close"),
-                    "volume": self._get(candle, "volume"),
-                    "is_closed": self._get(
-                        candle,
-                        "is_closed",
-                        "closed",
-                        default=False,
-                    ),
-                }
-
-            parsed = {}
-
-            valid = True
-
-            for field in ("open", "high", "low", "close"):
-                number = self._number(values[field])
-
-                if number is None or number <= 0:
-                    valid = False
-                    break
-
-                parsed[field] = number
-
-            volume = self._number(values["volume"])
-
-            if volume is None or volume < 0:
-                valid = False
-
-            if not valid:
-                continue
-
-            if values["is_closed"] is not True:
-                continue
-
-            if (
-                parsed["high"] < parsed["low"]
-                or parsed["high"] < max(
-                    parsed["open"],
-                    parsed["close"],
+                is_closed = getattr(
+                    candle,
+                    "is_closed",
+                    getattr(candle, "closed", True)
                 )
-                or parsed["low"] > min(
-                    parsed["open"],
-                    parsed["close"],
+
+                if is_closed is False:
+                    continue
+
+                open_price = self._safe_float(
+                    getattr(candle, "open", 0)
                 )
-            ):
+                high = self._safe_float(
+                    getattr(candle, "high", 0)
+                )
+                low = self._safe_float(
+                    getattr(candle, "low", 0)
+                )
+                close = self._safe_float(
+                    getattr(candle, "close", 0)
+                )
+
+            if min(open_price, high, low, close) <= 0:
                 continue
 
-            parsed["volume"] = volume
-            result.append(parsed)
+            if high < low:
+                continue
+
+            if high < max(open_price, close):
+                continue
+
+            if low > min(open_price, close):
+                continue
+
+            result.append({
+                "open": open_price,
+                "high": high,
+                "low": low,
+                "close": close,
+            })
 
         return result
 
-    @staticmethod
-    def _ema(
-        values: list[float],
-        period: int,
-    ) -> Optional[float]:
+    # --------------------------------------------------------
+    # INDICATORS
+    # --------------------------------------------------------
 
-        if len(values) < period:
-            return None
+    @staticmethod
+    def _ema(values: Sequence[float], period: int) -> float:
+
+        if len(values) < period or period <= 0:
+            return 0.0
 
         multiplier = 2.0 / (period + 1.0)
 
@@ -299,639 +671,218 @@ class EntryEngine:
 
         for value in values[period:]:
             ema = (
-                value * multiplier
-                + ema * (1.0 - multiplier)
-            )
+                (value - ema) * multiplier
+            ) + ema
 
         return ema
 
+    @staticmethod
     def _atr(
-        self,
-        candles: list[dict[str, float]],
-    ) -> Optional[float]:
+        candles: Sequence[Dict[str, float]],
+        period: int = 14
+    ) -> float:
 
-        if len(candles) < self.ATR_PERIOD + 1:
-            return None
+        if len(candles) < period + 1:
+            return 0.0
 
-        true_ranges = []
+        true_ranges: List[float] = []
 
         for index in range(1, len(candles)):
-
             current = candles[index]
             previous = candles[index - 1]
 
             tr = max(
                 current["high"] - current["low"],
-                abs(
-                    current["high"] - previous["close"]
-                ),
-                abs(
-                    current["low"] - previous["close"]
-                ),
+                abs(current["high"] - previous["close"]),
+                abs(current["low"] - previous["close"]),
             )
 
-            true_ranges.append(tr)
+            if tr >= 0 and isfinite(tr):
+                true_ranges.append(tr)
 
-        if len(true_ranges) < self.ATR_PERIOD:
-            return None
+        if len(true_ranges) < period:
+            return 0.0
 
-        atr = sum(
-            true_ranges[:self.ATR_PERIOD]
-        ) / self.ATR_PERIOD
+        # Wilder's smoothing.
+        atr = sum(true_ranges[:period]) / period
 
-        for value in true_ranges[self.ATR_PERIOD:]:
+        for tr in true_ranges[period:]:
             atr = (
-                atr * (self.ATR_PERIOD - 1)
-                + value
-            ) / self.ATR_PERIOD
+                (atr * (period - 1)) + tr
+            ) / period
 
         return atr
 
-    def _extract_indicator(
-        self,
-        technical: Any,
-        *names: str,
-    ) -> Optional[float]:
-
-        value = self._get(
-            technical,
-            *names,
-        )
-
-        return self._number(value)
-
-    def _extract_level(
-        self,
-        structure: Any,
-        *names: str,
-    ) -> Optional[float]:
-
-        value = self._get(
-            structure,
-            *names,
-        )
-
-        if isinstance(value, dict):
-            value = self._get(
-                value,
-                "price",
-                "level",
-                "value",
-            )
-
-        elif isinstance(value, (list, tuple)):
-            if not value:
-                return None
-
-            value = value[0]
-
-        return self._number(value)
+    # --------------------------------------------------------
+    # SUPPORT / RESISTANCE
+    # --------------------------------------------------------
 
     @staticmethod
-    def _rr(
-        entry: float,
-        stop: float,
-        target: float,
+    def _nearest_support(
+        lows: Sequence[float],
+        price: float,
+        lookback: int
     ) -> float:
 
-        risk = entry - stop
+        recent = lows[-lookback:]
 
-        if risk <= 0:
+        candidates = [
+            value for value in recent
+            if 0 < value < price
+        ]
+
+        if not candidates:
             return 0.0
 
-        return (target - entry) / risk
+        return max(candidates)
 
-    def _empty(
+    @staticmethod
+    def _nearest_resistance(
+        highs: Sequence[float],
+        price: float,
+        lookback: int
+    ) -> float:
+
+        recent = highs[-lookback:]
+
+        candidates = [
+            value for value in recent
+            if value > price
+        ]
+
+        if not candidates:
+            return 0.0
+
+        return min(candidates)
+
+    # --------------------------------------------------------
+    # GENERIC HELPERS
+    # --------------------------------------------------------
+
+    @staticmethod
+    def _safe_float(value: Any) -> float:
+
+        try:
+            number = float(value)
+
+            if not isfinite(number):
+                return 0.0
+
+            return number
+
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+
+    @staticmethod
+    def _extract_number(
+        source: Any,
+        names: Tuple[str, ...]
+    ) -> Optional[float]:
+
+        for name in names:
+
+            if isinstance(source, dict):
+                value = source.get(name)
+            else:
+                value = getattr(source, name, None)
+
+            if value is None:
+                continue
+
+            try:
+                number = float(value)
+
+                if isfinite(number):
+                    return number
+
+            except (TypeError, ValueError, OverflowError):
+                continue
+
+        return None
+
+    @staticmethod
+    def _extract_bool(
+        source: Any,
+        names: Tuple[str, ...]
+    ) -> Optional[bool]:
+
+        for name in names:
+
+            if isinstance(source, dict):
+                value = source.get(name)
+            else:
+                value = getattr(source, name, None)
+
+            if isinstance(value, bool):
+                return value
+
+        return None
+
+    # --------------------------------------------------------
+    # INVALID PLAN
+    # --------------------------------------------------------
+
+    def _invalid_plan(
         self,
         symbol: str,
         timeframe: str,
-        current_price: float,
-        warning: str,
-        setup_type: str = "NONE",
+        price: float,
+        reason: str,
+        ema20: float = 0.0,
+        ema50: float = 0.0,
+        atr: float = 0.0,
+        atr_percent: float = 0.0,
+        support: float = 0.0,
+        resistance: float = 0.0,
+        score: int = 0,
+        reasons: Optional[List[str]] = None,
+        warnings: Optional[List[str]] = None,
     ) -> EntryPlan:
-
-        return EntryPlan(
-            symbol=symbol.upper(),
-            timeframe=timeframe,
-            valid=False,
-            status="WAIT",
-            setup_type=setup_type,
-            current_price=current_price,
-            entry_price=None,
-            entry_zone_low=None,
-            entry_zone_high=None,
-            stop_loss=None,
-            target_1=None,
-            target_2=None,
-            target_3=None,
-            risk_percent=None,
-            reward_risk_1=None,
-            reward_risk_2=None,
-            reward_risk_3=None,
-            atr=None,
-            atr_percent=None,
-            nearest_support=None,
-            nearest_resistance=None,
-            ema20=None,
-            ema50=None,
-            entry_quality_score=0.0,
-            confirmation_count=0,
-            reasons=(),
-            warnings=(warning,),
-        )
-
-    def analyze(
-        self,
-        symbol: str,
-        candles: Any,
-        current_price: float,
-        technical: Any = None,
-        structure: Any = None,
-        timeframe: str = "15m",
-    ) -> EntryPlan:
-
-        symbol = str(symbol).strip().upper()
-        timeframe = str(timeframe).strip()
-
-        price = self._number(current_price)
-
-        if price is None or price <= 0:
-            return self._empty(
-                symbol,
-                timeframe,
-                0.0,
-                "Invalid current price.",
-            )
-
-        parsed = self._extract_candles(candles)
-
-        if len(parsed) < self.MIN_CANDLES:
-            return self._empty(
-                symbol,
-                timeframe,
-                price,
-                "Insufficient valid closed candles.",
-            )
-
-        closes = [c["close"] for c in parsed]
-
-        ema20 = self._extract_indicator(
-            technical,
-            "ema20",
-            "ema_20",
-        )
-
-        ema50 = self._extract_indicator(
-            technical,
-            "ema50",
-            "ema_50",
-        )
-
-        if ema20 is None:
-            ema20 = self._ema(closes, 20)
-
-        if ema50 is None:
-            ema50 = self._ema(closes, 50)
-
-        atr = self._extract_indicator(
-            technical,
-            "atr",
-            "atr14",
-            "atr_14",
-        )
-
-        if atr is None:
-            atr = self._atr(parsed)
-
-        if (
-            ema20 is None
-            or ema50 is None
-            or atr is None
-            or atr <= 0
-        ):
-            return self._empty(
-                symbol,
-                timeframe,
-                price,
-                "Required EMA or ATR data unavailable.",
-            )
-
-        atr_percent = atr / price * 100.0
-
-        support = self._extract_level(
-            structure,
-            "nearest_support",
-            "support",
-            "support_level",
-        )
-
-        resistance = self._extract_level(
-            structure,
-            "nearest_resistance",
-            "resistance",
-            "resistance_level",
-        )
-
-        recent = parsed[-3:]
-        previous = parsed[-4:-1]
-
-        last = recent[-1]
-        previous_close = parsed[-2]["close"]
-
-        bullish_close = (
-            last["close"] > last["open"]
-        )
-
-        bullish_recovery = (
-            bullish_close
-            and last["close"] > previous_close
-        )
-
-        ema_bullish = ema20 > ema50
-        above_ema20 = price >= ema20
-        above_ema50 = price >= ema50
-
-        recent_high = max(
-            candle["high"]
-            for candle in parsed[-20:-1]
-        )
-
-        recent_low = min(
-            candle["low"]
-            for candle in parsed[-20:-1]
-        )
-
-        reasons: list[str] = []
-        warnings: list[str] = []
-
-        setup_type = "NONE"
-        proposed_entry = price
-
-        # -------------------------------------------------
-        # 1. SUPPORT BOUNCE
-        # -------------------------------------------------
-
-        support_bounce = False
-
-        if support is not None and support < price:
-
-            support_distance = (
-                price - support
-            ) / price * 100.0
-
-            support_near = (
-                support_distance
-                <= max(atr_percent * 1.2, 0.3)
-            )
-
-            touched_support = any(
-                candle["low"] <= support * 1.005
-                for candle in recent
-            )
-
-            support_bounce = (
-                support_near
-                and touched_support
-                and bullish_recovery
-            )
-
-        if support_bounce:
-            setup_type = "SUPPORT_BOUNCE"
-            proposed_entry = price
-
-            reasons.append(
-                "Recent support test followed by bullish recovery."
-            )
-
-        # -------------------------------------------------
-        # 2. BREAKOUT RETEST
-        # -------------------------------------------------
-
-        breakout_retest = False
-
-        if resistance is not None:
-
-            prior_above = any(
-                candle["close"] > resistance
-                for candle in previous
-            )
-
-            current_near = (
-                abs(price - resistance)
-                <= max(atr * 0.5, resistance * 0.002)
-            )
-
-            retest_hold = (
-                last["low"] <= resistance * 1.005
-                and last["close"] >= resistance
-            )
-
-            breakout_retest = (
-                prior_above
-                and current_near
-                and retest_hold
-                and bullish_close
-            )
-
-        if (
-            breakout_retest
-            and setup_type == "NONE"
-        ):
-            setup_type = "BREAKOUT_RETEST"
-            proposed_entry = price
-
-            reasons.append(
-                "Previous breakout level held during retest."
-            )
-
-        # -------------------------------------------------
-        # 3. EMA PULLBACK
-        # -------------------------------------------------
-
-        ema_pullback = False
-
-        ema_touch = (
-            last["low"] <= ema20 * 1.005
-            and last["close"] >= ema20
-        )
-
-        ema_pullback = (
-            ema_bullish
-            and ema_touch
-            and bullish_close
-        )
-
-        if (
-            ema_pullback
-            and setup_type == "NONE"
-        ):
-            setup_type = "EMA_PULLBACK"
-            proposed_entry = price
-
-            reasons.append(
-                "EMA20 pullback with bullish candle confirmation."
-            )
-
-        if setup_type == "NONE":
-            return self._empty(
-                symbol,
-                timeframe,
-                price,
-                "No confirmed support bounce, breakout retest or EMA pullback.",
-            )
-
-        # -------------------------------------------------
-        # Entry distance and chase protection
-        # -------------------------------------------------
-
-        distance_atr = abs(
-            price - proposed_entry
-        ) / atr
-
-        if distance_atr > self.max_entry_distance_atr:
-            return self._empty(
-                symbol,
-                timeframe,
-                price,
-                "Entry is too far from the reference price.",
-                setup_type,
-            )
-
-        # -------------------------------------------------
-        # Preliminary stop loss
-        # -------------------------------------------------
-
-        stop_candidates = [
-            price - atr * 1.5,
-            recent_low - atr * 0.15,
-        ]
-
-        if (
-            setup_type == "SUPPORT_BOUNCE"
-            and support is not None
-        ):
-            stop_candidates.append(
-                support - atr * 0.20
-            )
-
-        if (
-            setup_type == "BREAKOUT_RETEST"
-            and resistance is not None
-        ):
-            stop_candidates.append(
-                resistance - atr * 0.30
-            )
-
-        stop = min(stop_candidates)
-
-        if stop <= 0 or stop >= proposed_entry:
-            return self._empty(
-                symbol,
-                timeframe,
-                price,
-                "Unable to calculate a valid Spot stop loss.",
-                setup_type,
-            )
-
-        risk_percent = (
-            proposed_entry - stop
-        ) / proposed_entry * 100.0
-
-        if risk_percent < self.MIN_STOP_DISTANCE_PERCENT:
-            return self._empty(
-                symbol,
-                timeframe,
-                price,
-                "Stop distance is too small for reliable execution.",
-                setup_type,
-            )
-
-        if risk_percent > self.max_stop_distance_percent:
-            return self._empty(
-                symbol,
-                timeframe,
-                price,
-                "Stop distance exceeds maximum configured risk.",
-                setup_type,
-            )
-
-        # -------------------------------------------------
-        # Targets
-        # -------------------------------------------------
-
-        risk_distance = proposed_entry - stop
-
-        targets = [
-            proposed_entry
-            + risk_distance * multiple
-            for multiple in self.TARGET_R_MULTIPLES
-        ]
-
-        t1, t2, t3 = targets
-
-        # Avoid placing targets directly into nearby resistance.
-        if resistance is not None and resistance > proposed_entry:
-
-            if resistance < t1:
-                warnings.append(
-                    "Nearby resistance is below preliminary T1."
-                )
-
-            elif resistance < t2:
-                warnings.append(
-                    "Resistance may obstruct the path to T2."
-                )
-
-        # -------------------------------------------------
-        # Entry quality
-        # -------------------------------------------------
-
-        score = 0.0
-        confirmations = 0
-
-        if setup_type == "SUPPORT_BOUNCE":
-            score += 25.0
-            confirmations += 1
-
-        elif setup_type == "BREAKOUT_RETEST":
-            score += 30.0
-            confirmations += 1
-
-        elif setup_type == "EMA_PULLBACK":
-            score += 25.0
-            confirmations += 1
-
-        if ema_bullish:
-            score += 15.0
-            confirmations += 1
-            reasons.append("EMA20 is above EMA50.")
-
-        else:
-            warnings.append(
-                "EMA20 is not above EMA50."
-            )
-
-        if above_ema20:
-            score += 10.0
-            confirmations += 1
-
-        if above_ema50:
-            score += 10.0
-            confirmations += 1
-
-        if bullish_recovery:
-            score += 15.0
-            confirmations += 1
-            reasons.append(
-                "Latest closed candle shows bullish recovery."
-            )
-
-        if atr_percent <= 2.0:
-            score += 10.0
-
-        elif atr_percent <= 3.5:
-            score += 6.0
-
-        else:
-            warnings.append(
-                "Elevated ATR volatility increases execution risk."
-            )
-
-        if risk_percent <= 1.5:
-            score += 15.0
-
-        elif risk_percent <= 2.5:
-            score += 10.0
-
-        elif risk_percent <= 3.5:
-            score += 5.0
-
-        score = round(
-            max(0.0, min(100.0, score)),
-            2,
-        )
-
-        if score < self.min_entry_quality:
-            return EntryPlan(
-                symbol=symbol,
-                timeframe=timeframe,
-                valid=False,
-                status="WAIT",
-                setup_type=setup_type,
-                current_price=price,
-                entry_price=None,
-                entry_zone_low=None,
-                entry_zone_high=None,
-                stop_loss=round(stop, 12),
-                target_1=round(t1, 12),
-                target_2=round(t2, 12),
-                target_3=round(t3, 12),
-                risk_percent=round(risk_percent, 4),
-                reward_risk_1=1.0,
-                reward_risk_2=1.5,
-                reward_risk_3=2.0,
-                atr=round(atr, 12),
-                atr_percent=round(atr_percent, 4),
-                nearest_support=support,
-                nearest_resistance=resistance,
-                ema20=round(ema20, 12),
-                ema50=round(ema50, 12),
-                entry_quality_score=score,
-                confirmation_count=confirmations,
-                reasons=tuple(reasons),
-                warnings=tuple(
-                    warnings + [
-                        "Entry quality is below minimum threshold."
-                    ]
-                ),
-            )
-
-        entry_buffer = min(
-            atr * 0.10,
-            proposed_entry * 0.001,
-        )
-
-        entry_low = proposed_entry - entry_buffer
-        entry_high = proposed_entry + entry_buffer
 
         return EntryPlan(
             symbol=symbol,
             timeframe=timeframe,
-            valid=True,
-            status="ENTRY_CANDIDATE",
-            setup_type=setup_type,
-            current_price=round(price, 12),
-            entry_price=round(proposed_entry, 12),
-            entry_zone_low=round(entry_low, 12),
-            entry_zone_high=round(entry_high, 12),
-            stop_loss=round(stop, 12),
-            target_1=round(t1, 12),
-            target_2=round(t2, 12),
-            target_3=round(t3, 12),
-            risk_percent=round(risk_percent, 4),
-            reward_risk_1=1.0,
-            reward_risk_2=1.5,
-            reward_risk_3=2.0,
-            atr=round(atr, 12),
-            atr_percent=round(atr_percent, 4),
-            nearest_support=(
-                round(support, 12)
-                if support is not None
-                else None
-            ),
-            nearest_resistance=(
-                round(resistance, 12)
-                if resistance is not None
-                else None
-            ),
-            ema20=round(ema20, 12),
-            ema50=round(ema50, 12),
+            valid=False,
+            status="REJECTED",
+            setup_type="SCALP" if timeframe in ("5m", "15m") else "SWING",
+
+            current_price=price,
+            entry_price=0.0,
+            entry_zone_low=0.0,
+            entry_zone_high=0.0,
+
+            stop_loss=0.0,
+            target_1=0.0,
+            target_2=0.0,
+            target_3=0.0,
+
+            risk_percent=0.0,
+            reward_risk_1=0.0,
+            reward_risk_2=0.0,
+            reward_risk_3=0.0,
+
+            atr=atr,
+            atr_percent=atr_percent,
+
+            nearest_support=support,
+            nearest_resistance=resistance,
+
+            ema20=ema20,
+            ema50=ema50,
+
             entry_quality_score=score,
-            confirmation_count=confirmations,
-            reasons=tuple(reasons),
-            warnings=tuple(warnings),
+            confirmation_count=0,
+
+            reasons=tuple(reasons or []),
+            warnings=tuple((warnings or []) + [reason]),
         )
 
-    def evaluate(self, *args: Any, **kwargs: Any) -> EntryPlan:
-        """Compatibility alias for analyze()."""
-        return self.analyze(*args, **kwargs)
+
+# ============================================================
+# MODULE EXPORTS
+# ============================================================
+
+__all__ = [
+    "EntryPlan",
+    "EntryEngine",
+]
