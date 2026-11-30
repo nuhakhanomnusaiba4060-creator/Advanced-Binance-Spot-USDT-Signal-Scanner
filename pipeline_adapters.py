@@ -2,34 +2,44 @@
 """
 File: pipeline_adapters.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 1.0.0
+Version: 1.0.1
 Python: 3.11+
 
 Purpose:
-    Connect the nine Scanner stages to existing project engines.
+Connect the nine Scanner stages to existing project engines.
 
 Safety:
-    - Binance Spot USDT only.
-    - BUY only.
-    - No Futures / Margin.
-    - No order execution.
-    - Closed candles only.
-    - Fail closed on missing or invalid data.
-    - Maximum three ranked signals.
+- Binance Spot USDT only.
+- BUY only.
+- No Futures / Margin.
+- No order execution.
+- Closed candles only.
+- Fail closed on missing or invalid data.
+- Maximum three ranked signals.
 
 Important:
-    Project-specific model extraction and construction are injected
-    through PipelineServices callbacks. Unknown model fields and
-    constructors are deliberately not guessed.
+Project-specific model extraction and construction are injected
+through PipelineServices callbacks. Unknown model fields and
+constructors are deliberately not guessed.
+
+Version 1.0.1:
+- Fixed RankingResult.ranked_signals extraction.
+- Uses RankedSignal.classification for final classification.
+- Enforces BUY direction before ranking.
+- Does not require direction or signal_type on RankedSignal.
+- Enforces validation.approved before ranking.
+- Normalizes classification and direction values.
+- Adds strict max_signals integer validation.
+- Preserves all nine pipeline stages and existing engine calls.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 
-ADAPTER_VERSION = "1.0.0"
+ADAPTER_VERSION = "1.0.1"
 
 REQUIRED_STAGES = (
     "fetch_market",
@@ -57,7 +67,7 @@ class PipelineAdapterError(RuntimeError):
 
 
 # ---------------------------------------------------------------------
-# Safe model helpers
+# SAFE MODEL HELPERS
 # ---------------------------------------------------------------------
 
 def read_value(
@@ -102,6 +112,7 @@ def require_list(value: Any, description: str) -> list:
             f"{description} must be a list or tuple; "
             f"received {type(value).__name__}"
         )
+
     return list(value)
 
 
@@ -122,6 +133,27 @@ def require_symbol(candidate: Any) -> str:
         raise PipelineAdapterError("Empty base asset in symbol.")
 
     return symbol
+
+
+def normalize_text(value: Any) -> Optional[str]:
+    """
+    Normalize a string or enum-like value.
+
+    Unknown or non-string values return None.
+    """
+
+    if value is None:
+        return None
+
+    if not isinstance(value, str):
+        value = getattr(value, "value", None)
+
+    if not isinstance(value, str):
+        return None
+
+    normalized = value.strip().upper()
+
+    return normalized if normalized else None
 
 
 def candle_close(candle: Any) -> float:
@@ -170,6 +202,43 @@ def extract_collection(
     return require_list(extractor(result), description)
 
 
+def extract_ranked_collection(
+    result: Any,
+    extractor: Optional[Callable[[Any], Any]],
+) -> list:
+    """
+    Extract ranked signals from the known RankingResult structure.
+
+    Supported:
+    - list / tuple
+    - explicit ranked_signal_extractor callback
+    - RankingResult.ranked_signals
+    - Mapping['ranked_signals']
+    """
+
+    if extractor is not None:
+        return require_list(
+            extractor(result),
+            "RankingResult ranked signals",
+        )
+
+    if isinstance(result, (list, tuple)):
+        return list(result)
+
+    ranked = read_value(result, ("ranked_signals",))
+
+    if ranked is None:
+        raise PipelineAdapterError(
+            "Ranking result does not expose ranked_signals. "
+            "Configure ranked_signal_extractor if using a custom model."
+        )
+
+    return require_list(
+        ranked,
+        "RankingResult ranked signals",
+    )
+
+
 def require_callable_result(
     callback: Optional[Callable],
     description: str,
@@ -179,11 +248,64 @@ def require_callable_result(
             f"Required PipelineServices callback is not configured: "
             f"{description}"
         )
+
     return callback
 
 
 # ---------------------------------------------------------------------
-# Dependency container
+# RANKING SAFETY HELPERS
+# ---------------------------------------------------------------------
+
+def candidate_is_buy(candidate: Any) -> bool:
+    """
+    Require an explicit BUY direction before ranking.
+
+    Missing direction is rejected. It is never inferred.
+    """
+
+    direction = read_value(candidate, ("direction", "side"))
+
+    return normalize_text(direction) == "BUY"
+
+
+def candidate_is_validated(candidate: Any) -> bool:
+    """
+    Require an explicit validation object with approved is True.
+
+    The ranker uses the same validation approval contract.
+    """
+
+    validation = read_value(
+        candidate,
+        (
+            "validation",
+            "validation_result",
+            "validator_result",
+        ),
+    )
+
+    approved = read_value(validation, ("approved",))
+
+    return approved is True
+
+
+def ranked_classification(signal: Any) -> Optional[str]:
+    """
+    Read the actual RankedSignal classification field.
+
+    RankedSignal does not need direction or signal_type fields.
+    """
+
+    value = read_value(
+        signal,
+        ("classification",),
+    )
+
+    return normalize_text(value)
+
+
+# ---------------------------------------------------------------------
+# DEPENDENCY CONTAINER
 # ---------------------------------------------------------------------
 
 @dataclass
@@ -241,7 +363,7 @@ class PipelineServices:
 
 
 # ---------------------------------------------------------------------
-# Adapter implementation
+# ADAPTER IMPLEMENTATION
 # ---------------------------------------------------------------------
 
 @dataclass
@@ -250,14 +372,37 @@ class PipelineAdapter:
     logger: Any = None
 
     def __post_init__(self) -> None:
-        if not 1 <= self.services.max_signals <= 3:
-            raise ValueError("max_signals must be between 1 and 3.")
+        if not isinstance(self.services, PipelineServices):
+            raise TypeError(
+                "services must be a PipelineServices instance."
+            )
 
-        if not self.services.btc_timeframes:
-            raise ValueError("BTC timeframes cannot be empty.")
+        max_signals = self.services.max_signals
 
-        if not self.services.analysis_timeframes:
-            raise ValueError("Analysis timeframes cannot be empty.")
+        if (
+            isinstance(max_signals, bool)
+            or not isinstance(max_signals, int)
+            or not 1 <= max_signals <= 3
+        ):
+            raise ValueError(
+                "max_signals must be an integer between 1 and 3."
+            )
+
+        if (
+            not isinstance(self.services.btc_timeframes, tuple)
+            or not self.services.btc_timeframes
+        ):
+            raise ValueError(
+                "BTC timeframes must be a non-empty tuple."
+            )
+
+        if (
+            not isinstance(self.services.analysis_timeframes, tuple)
+            or not self.services.analysis_timeframes
+        ):
+            raise ValueError(
+                "Analysis timeframes must be a non-empty tuple."
+            )
 
         for name in REQUIRED_STAGES:
             if not callable(getattr(self, name, None)):
@@ -268,6 +413,7 @@ class PipelineAdapter:
             return
 
         method = getattr(self.logger, level, None)
+
         if callable(method):
             method(message)
 
@@ -320,11 +466,16 @@ class PipelineAdapter:
         if value is None:
             value = latest_close(candles)
 
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+        ):
             raise PipelineAdapterError("Invalid current market price.")
 
         if value <= 0:
-            raise PipelineAdapterError("Current market price is not positive.")
+            raise PipelineAdapterError(
+                "Current market price is not positive."
+            )
 
         return float(value)
 
@@ -466,15 +617,25 @@ class PipelineAdapter:
         result = self.services.btc_regime_engine.analyze(candles)
 
         if result is None:
-            raise PipelineAdapterError("BTC regime analysis returned None.")
+            raise PipelineAdapterError(
+                "BTC regime analysis returned None."
+            )
 
         allow_longs = read_value(
             result,
-            ("allow_new_longs", "allow_long", "long_allowed", "buy_allowed"),
+            (
+                "allow_new_longs",
+                "allow_long",
+                "long_allowed",
+                "buy_allowed",
+            ),
         )
 
         if allow_longs is False:
-            self._log("warning", "BTC regime does not allow new longs.")
+            self._log(
+                "warning",
+                "BTC regime does not allow new longs.",
+            )
 
         return {"btc_regime": result}
 
@@ -845,6 +1006,7 @@ class PipelineAdapter:
         )
 
         ranking_candidates = []
+        seen_candidates = set()
 
         for item in validated:
             candidate = candidate_builder(
@@ -857,19 +1019,24 @@ class PipelineAdapter:
                     "ranking_candidate_builder must return a mapping."
                 )
 
-            symbol = require_symbol(candidate)
-
-            direction = read_value(candidate, ("direction", "side"))
-            signal_type = read_value(
-                candidate,
-                ("signal_type", "type"),
-            )
-
-            if direction != "BUY":
+            try:
+                symbol = require_symbol(candidate)
+            except PipelineAdapterError:
                 continue
 
-            if signal_type not in APPROVED_SIGNAL_TYPES:
+            # BUY must be explicit before ranking.
+            if not candidate_is_buy(candidate):
                 continue
+
+            # The validation result must explicitly approve the candidate.
+            if not candidate_is_validated(candidate):
+                continue
+
+            # Duplicate candidates must not enter the ranker.
+            if symbol in seen_candidates:
+                continue
+
+            seen_candidates.add(symbol)
 
             ranking_candidates.append(dict(candidate))
 
@@ -881,14 +1048,13 @@ class PipelineAdapter:
             max_signals=self.services.max_signals,
         )
 
-        ranked = extract_collection(
+        ranked = extract_ranked_collection(
             result,
             self.services.ranked_signal_extractor,
-            "RankingResult ranked signals",
         )
 
         safe_ranked = []
-        seen = set()
+        seen_ranked = set()
 
         for signal in ranked:
             try:
@@ -896,22 +1062,20 @@ class PipelineAdapter:
             except PipelineAdapterError:
                 continue
 
-            direction = read_value(signal, ("direction", "side"))
-            signal_type = read_value(
-                signal,
-                ("signal_type", "type"),
-            )
+            # RankedSignal uses classification, not signal_type.
+            classification = ranked_classification(signal)
 
-            if direction != "BUY":
+            if classification not in APPROVED_SIGNAL_TYPES:
                 continue
 
-            if signal_type not in APPROVED_SIGNAL_TYPES:
+            # Direction is intentionally not checked here:
+            # RankedSignal does not expose direction/side.
+            # BUY was explicitly enforced before ranking.
+
+            if symbol in seen_ranked:
                 continue
 
-            if symbol in seen:
-                continue
-
-            seen.add(symbol)
+            seen_ranked.add(symbol)
             safe_ranked.append(signal)
 
             if len(safe_ranked) >= self.services.max_signals:
@@ -962,3 +1126,28 @@ def build_stage_handlers(
     )
 
     return adapter.build_stage_handlers()
+
+
+# ---------------------------------------------------------------------
+# CHANGE LOG
+# ---------------------------------------------------------------------
+
+# Version 1.0.1
+# 1. Fixed RankingResult.ranked_signals extraction.
+# 2. Uses RankedSignal.classification for classification checks.
+# 3. Requires explicit BUY direction before ranking.
+# 4. Requires validation.approved is True before ranking.
+# 5. Removed invalid post-ranking direction/signal_type checks.
+# 6. Added duplicate protection before and after ranking.
+# 7. Added strict max_signals integer validation.
+# 8. Preserved the original nine-stage architecture and engine calls.
+#
+# Dependencies:
+# - Existing project engines supplied through PipelineServices.
+# - Existing project-specific builders and validators.
+# - signal_ranker.py exposing RankingResult.ranked_signals.
+#
+# Test Status:
+# - Static review: performed.
+# - Automated tests: not run in this response.
+# - Full project integration: not verified.
