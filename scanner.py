@@ -2,25 +2,17 @@
 """
 File: scanner.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.0
+Version: 4.0.1
 Python: 3.11+
 
-Main scanner orchestration engine.
+Purpose:
+- Sequential scanner orchestration.
+- Strict stage-output validation.
+- Spot USDT BUY-only restrictions.
+- Non-overlapping scan execution.
+- Structured results and stage diagnostics.
 
-Responsibilities:
-- Execute the complete scanning pipeline in order.
-- Maintain shared pipeline context.
-- Isolate stage failures.
-- Prevent overlapping scan runs.
-- Keep Spot USDT BUY-only restrictions.
-- Return structured scan results.
-
-Important:
-Engine-specific method adapters are injected through
-stage_handlers. This avoids assuming unverified method
-signatures from individual modules.
-
-No trade execution is performed by this module.
+No trade execution is performed.
 """
 
 from __future__ import annotations
@@ -55,8 +47,8 @@ class ScannerResult:
     selected_candidates: int = 0
     analyzed_candidates: int = 0
     validated_candidates: int = 0
-    final_signals: list[Any] = field(default_factory=list)
 
+    final_signals: list[Any] = field(default_factory=list)
     stages: list[StageResult] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -76,7 +68,7 @@ class ScannerResult:
             "validated_candidates": self.validated_candidates,
             "final_signals": [
                 item.to_dict()
-                if hasattr(item, "to_dict")
+                if callable(getattr(item, "to_dict", None))
                 else item
                 for item in self.final_signals
             ],
@@ -98,37 +90,11 @@ class ScannerResult:
 
 
 class ScannerError(Exception):
-    """Raised for critical scanner orchestration failures."""
+    """Critical scanner orchestration error."""
 
 
 class Scanner:
-    """
-    Sequential scanner orchestrator.
-
-    Required stage handlers:
-
-        fetch_market
-        select_coins
-        filter_market
-        analyze_btc
-        analyze_candidates
-        build_entries
-        calculate_risk
-        validate_signals
-        rank_signals
-
-    Each handler must:
-
-        1. Accept one context dictionary.
-        2. Return a dictionary containing updated context values.
-        3. Avoid modifying unrelated context values.
-        4. Never fabricate missing market information.
-
-    Individual candidate failures should be handled inside
-    their corresponding stage handler.
-    """
-
-    VERSION = "4.0.0"
+    VERSION = "4.0.1"
 
     REQUIRED_STAGES = (
         "fetch_market",
@@ -141,6 +107,28 @@ class Scanner:
         "validate_signals",
         "rank_signals",
     )
+
+    STAGE_OUTPUTS = {
+        "fetch_market": "market_data",
+        "select_coins": "selected_candidates",
+        "filter_market": "filtered_candidates",
+        "analyze_btc": "btc_regime",
+        "analyze_candidates": "analysis_results",
+        "build_entries": "entry_plans",
+        "calculate_risk": "risk_results",
+        "validate_signals": "validated_signals",
+        "rank_signals": "ranked_signals",
+    }
+
+    LIST_OUTPUTS = {
+        "selected_candidates",
+        "filtered_candidates",
+        "analysis_results",
+        "entry_plans",
+        "risk_results",
+        "validated_signals",
+        "ranked_signals",
+    }
 
     def __init__(
         self,
@@ -157,13 +145,13 @@ class Scanner:
             )
 
         self.stage_handlers = dict(stage_handlers)
-
         self.logger = logger or logging.getLogger(
             "binance_spot_v4.scanner"
         )
 
-        self.max_signals = max(
-            1, int(max_signals)
+        # V4 hard limit: maximum 3 signals per scan.
+        self.max_signals = min(
+            3, max(1, int(max_signals))
         )
 
         self.fail_on_missing_stage = bool(
@@ -171,11 +159,10 @@ class Scanner:
         )
 
         self._scan_lock = Lock()
-
         self._validate_handlers()
 
     # --------------------------------------------------
-    # Configuration validation
+    # Handler validation
     # --------------------------------------------------
 
     def _validate_handlers(self) -> None:
@@ -193,22 +180,30 @@ class Scanner:
             )
 
         for name, handler in self.stage_handlers.items():
-
             if not callable(handler):
                 raise ScannerError(
                     f"Stage handler is not callable: {name}"
                 )
 
     # --------------------------------------------------
-    # Utility methods
+    # Utilities
     # --------------------------------------------------
 
     @staticmethod
     def _utc_now() -> str:
-
         return datetime.now(
             timezone.utc
         ).isoformat()
+
+    @staticmethod
+    def _safe_list(value: Any) -> list:
+        if isinstance(value, list):
+            return value
+
+        if isinstance(value, tuple):
+            return list(value)
+
+        return []
 
     @staticmethod
     def _count(value: Any) -> int:
@@ -222,18 +217,18 @@ class Scanner:
         return 0
 
     @staticmethod
-    def _safe_list(value: Any) -> list:
+    def _read_field(item: Any, names: tuple[str, ...]) -> Any:
 
-        if value is None:
-            return []
+        if isinstance(item, dict):
+            for name in names:
+                if name in item:
+                    return item[name]
 
-        if isinstance(value, list):
-            return value
+        for name in names:
+            if hasattr(item, name):
+                return getattr(item, name)
 
-        if isinstance(value, tuple):
-            return list(value)
-
-        return []
+        return None
 
     def _log(self, level: str, message: str) -> None:
 
@@ -244,6 +239,130 @@ class Scanner:
         )
 
         method(message)
+
+    # --------------------------------------------------
+    # Trading restrictions
+    # --------------------------------------------------
+
+    def _validate_restrictions(
+        self,
+        context: dict[str, Any],
+    ) -> None:
+
+        if context.get("trading_mode") != "SPOT":
+            raise ScannerError(
+                "Trading mode violation: SPOT required."
+            )
+
+        if context.get("quote_asset") != "USDT":
+            raise ScannerError(
+                "Quote asset violation: USDT required."
+            )
+
+        if context.get("allowed_direction") != "BUY":
+            raise ScannerError(
+                "Direction violation: BUY only."
+            )
+
+        if int(context.get("max_signals", 0)) > 3:
+            raise ScannerError(
+                "Maximum signal limit cannot exceed 3."
+            )
+
+    @staticmethod
+    def _validate_final_signal(signal: Any) -> None:
+
+        symbol = Scanner._read_field(
+            signal,
+            ("symbol", "trading_symbol"),
+        )
+
+        if not isinstance(symbol, str):
+            raise ScannerError(
+                "Final signal has no valid symbol."
+            )
+
+        symbol = symbol.upper().strip()
+
+        if not symbol.endswith("USDT"):
+            raise ScannerError(
+                f"Non-USDT signal rejected: {symbol}"
+            )
+
+        direction = Scanner._read_field(
+            signal,
+            ("direction", "side", "trade_direction"),
+        )
+
+        if direction is not None:
+            if str(direction).upper().strip() != "BUY":
+                raise ScannerError(
+                    f"Non-BUY signal rejected: {symbol}"
+                )
+
+        signal_type = Scanner._read_field(
+            signal,
+            ("signal_type", "classification", "decision"),
+        )
+
+        if signal_type is not None:
+            allowed = {
+                "STRONG BUY",
+                "EXCELLENT BUY",
+            }
+
+            if str(signal_type).upper().strip() not in allowed:
+                raise ScannerError(
+                    f"Unapproved signal classification: {symbol}"
+                )
+
+    # --------------------------------------------------
+    # Stage output validation
+    # --------------------------------------------------
+
+    def _validate_stage_output(
+        self,
+        stage_name: str,
+        output: dict[str, Any],
+        context: dict[str, Any],
+    ) -> int:
+
+        expected_key = self.STAGE_OUTPUTS[stage_name]
+
+        # The current stage must explicitly return its output.
+        if expected_key not in output:
+            raise ScannerError(
+                f"{stage_name} did not return required key "
+                f"'{expected_key}'."
+            )
+
+        value = context.get(expected_key)
+
+        if value is None:
+            raise ScannerError(
+                f"{stage_name} returned None for '{expected_key}'."
+            )
+
+        if expected_key in self.LIST_OUTPUTS:
+            if not isinstance(value, (list, tuple)):
+                raise ScannerError(
+                    f"{expected_key} must be a list or tuple."
+                )
+
+        if stage_name == "fetch_market":
+            if not isinstance(value, (dict, list, tuple)):
+                raise ScannerError(
+                    "market_data must be a dictionary or list."
+                )
+
+        if stage_name == "analyze_btc":
+            if isinstance(value, (dict, list, tuple, str)):
+                if not value:
+                    raise ScannerError(
+                        "btc_regime is empty."
+                    )
+
+        return self._count(value)
 
     # --------------------------------------------------
     # Stage execution
@@ -266,7 +385,6 @@ class Scanner:
             )
 
             errors.append(message)
-
             stages.append(
                 StageResult(
                     name=stage_name,
@@ -290,27 +408,31 @@ class Scanner:
             output = handler(context)
 
             if not isinstance(output, dict):
-
                 raise ScannerError(
                     f"{stage_name} must return a dictionary."
                 )
 
-            # Stage results are merged into shared context.
+            # Merge output into the shared context.
             context.update(output)
 
-            duration = time.monotonic() - started
+            # Re-check protected settings after every handler.
+            self._validate_restrictions(context)
 
-            count = self._count(
-                output.get("items")
+            output_count = self._validate_stage_output(
+                stage_name,
+                output,
+                context,
             )
+
+            duration = time.monotonic() - started
 
             stages.append(
                 StageResult(
                     name=stage_name,
                     success=True,
                     duration_seconds=duration,
-                    message="Stage completed.",
-                    output_count=count,
+                    message="Stage completed and validated.",
+                    output_count=output_count,
                 )
             )
 
@@ -349,37 +471,6 @@ class Scanner:
             return False
 
     # --------------------------------------------------
-    # Context integrity
-    # --------------------------------------------------
-
-    @staticmethod
-    def _validate_context(context: dict[str, Any]) -> None:
-
-        required_outputs = {
-            "fetch_market": "market_data",
-            "select_coins": "selected_candidates",
-            "filter_market": "filtered_candidates",
-            "analyze_btc": "btc_regime",
-            "analyze_candidates": "analysis_results",
-            "build_entries": "entry_plans",
-            "calculate_risk": "risk_results",
-            "validate_signals": "validated_signals",
-            "rank_signals": "ranked_signals",
-        }
-
-        for stage, key in required_outputs.items():
-
-            if key not in context:
-                raise ScannerError(
-                    f"Stage {stage} did not provide '{key}'."
-                )
-
-            if context[key] is None:
-                raise ScannerError(
-                    f"Stage {stage} returned empty '{key}'."
-                )
-
-    # --------------------------------------------------
     # Scan execution
     # --------------------------------------------------
 
@@ -389,7 +480,6 @@ class Scanner:
     ) -> ScannerResult:
 
         if not self._scan_lock.acquire(blocking=False):
-
             raise ScannerError(
                 "A scanner run is already in progress."
             )
@@ -408,6 +498,9 @@ class Scanner:
             "allowed_direction": "BUY",
             "max_signals": self.max_signals,
             "scan_started_at": started_at,
+
+            # These are initial placeholders only.
+            # Each stage must explicitly return its own output.
             "market_data": None,
             "selected_candidates": [],
             "filtered_candidates": [],
@@ -419,26 +512,32 @@ class Scanner:
             "ranked_signals": [],
         }
 
-        if initial_context:
-
-            # Never allow callers to override core trading restrictions.
-            protected = {
-                "version",
-                "trading_mode",
-                "quote_asset",
-                "allowed_direction",
-                "max_signals",
-            }
-
-            for key, value in initial_context.items():
-
-                if key not in protected:
-                    context[key] = value
-
         success = True
         status = "COMPLETED"
 
         try:
+
+            if initial_context is not None:
+
+                if not isinstance(initial_context, dict):
+                    raise ScannerError(
+                        "initial_context must be a dictionary."
+                    )
+
+                protected = {
+                    "version",
+                    "trading_mode",
+                    "quote_asset",
+                    "allowed_direction",
+                    "max_signals",
+                    "scan_started_at",
+                }
+
+                for key, value in initial_context.items():
+                    if key not in protected:
+                        context[key] = value
+
+            self._validate_restrictions(context)
 
             for stage_name in self.REQUIRED_STAGES:
 
@@ -450,26 +549,8 @@ class Scanner:
                 )
 
                 if not stage_success:
-
                     success = False
                     status = "FAILED"
-
-                    # Downstream stages cannot safely run after
-                    # a failed required stage.
-                    break
-
-                try:
-                    self._validate_context(
-                        context
-                    )
-
-                except ScannerError as exc:
-
-                    errors.append(str(exc))
-
-                    success = False
-                    status = "INVALID_STAGE_OUTPUT"
-
                     break
 
             if success:
@@ -478,11 +559,14 @@ class Scanner:
                     context.get("ranked_signals")
                 )
 
-                context["ranked_signals"] = ranked[
-                    :self.max_signals
-                ]
+                # Validate every final signal before returning it.
+                for signal in ranked:
+                    self._validate_final_signal(signal)
 
-                if not ranked:
+                final_signals = ranked[:self.max_signals]
+                context["ranked_signals"] = final_signals
+
+                if not final_signals:
                     status = "NO_APPROVED_SIGNALS"
 
         except Exception as exc:
@@ -491,8 +575,7 @@ class Scanner:
             status = "FAILED"
 
             errors.append(
-                f"Unexpected scanner error: "
-                f"{type(exc).__name__}: {exc}"
+                f"Scanner error: {type(exc).__name__}: {exc}"
             )
 
             self._log(
@@ -503,21 +586,14 @@ class Scanner:
         finally:
 
             finished_at = self._utc_now()
-
-            duration = (
-                time.monotonic() - started_clock
-            )
+            duration = time.monotonic() - started_clock
 
             self._scan_lock.release()
 
         market_data = context.get("market_data")
 
-        market_symbols = self._count(
-            market_data
-        )
-
         selected = self._safe_list(
-            context.get("filtered_candidates")
+            context.get("selected_candidates")
         )
 
         analyzed = self._safe_list(
@@ -530,7 +606,7 @@ class Scanner:
 
         final_signals = self._safe_list(
             context.get("ranked_signals")
-        )
+        ) if success else []
 
         result = ScannerResult(
             success=success,
@@ -538,10 +614,15 @@ class Scanner:
             started_at=started_at,
             finished_at=finished_at,
             duration_seconds=duration,
-            total_market_symbols=market_symbols,
+
+            total_market_symbols=self._count(
+                market_data
+            ),
+
             selected_candidates=len(selected),
             analyzed_candidates=len(analyzed),
             validated_candidates=len(validated),
+
             final_signals=final_signals,
             stages=stages,
             errors=errors,
@@ -560,7 +641,7 @@ class Scanner:
         return result
 
     # --------------------------------------------------
-    # Health information
+    # Health check
     # --------------------------------------------------
 
     def health_check(self) -> dict[str, Any]:
@@ -585,6 +666,7 @@ class Scanner:
             "trading_mode": "SPOT",
             "quote_asset": "USDT",
             "allowed_direction": "BUY",
+            "max_signals": self.max_signals,
             "required_stages": list(self.REQUIRED_STAGES),
             "missing_stages": missing,
             "invalid_handlers": invalid,
