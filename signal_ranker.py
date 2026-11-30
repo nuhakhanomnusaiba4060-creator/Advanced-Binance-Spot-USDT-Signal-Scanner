@@ -2,7 +2,7 @@
 """
 File: signal_ranker.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.0
+Version: 4.0.1
 Python: 3.11+
 
 Purpose:
@@ -91,7 +91,7 @@ class SignalRanker:
     not ranking bonuses.
     """
 
-    VERSION = "4.0.0"
+    VERSION = "4.0.1"
 
     WEIGHTS = {
         "score": 0.40,
@@ -277,6 +277,7 @@ class SignalRanker:
         rr = self._number(
             self._get(
                 risk,
+                "net_rr_t2",
                 "net_rr",
                 "net_risk_reward",
                 "net_risk_reward_ratio",
@@ -304,6 +305,7 @@ class SignalRanker:
         value = self._number(
             self._get(
                 entry,
+                "entry_quality_score",
                 "quality_score",
                 "entry_quality",
                 "score",
