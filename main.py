@@ -1,8 +1,7 @@
-
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.1
+Version: 4.0.2
 Python: 3.11+
 
 Purpose:
@@ -10,6 +9,7 @@ Purpose:
 - Connect the nine scanner pipeline stages.
 - Keep all processing Binance Spot USDT BUY-only.
 - Enforce fail-closed behavior when an engine interface is missing.
+- Send approved signals to Telegram without blocking scanner execution.
 - No order execution.
 
 Pipeline:
@@ -24,9 +24,10 @@ Pipeline:
 9. rank_signals
 
 IMPORTANT:
-This file does not assume that unknown engine methods exist.
-Engine method names are resolved from explicit candidate names.
-If an engine cannot be connected, startup stops with a clear error.
+- Unknown engine methods are never assumed.
+- Missing integrations stop or safely reject processing.
+- Duplicate-check must explicitly return False to approve continuation.
+- Telegram errors never stop the scanner.
 """
 
 from __future__ import annotations
@@ -39,10 +40,10 @@ import sys
 import traceback
 
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 
 
-VERSION = "4.0.1"
+VERSION = "4.0.2"
 SYSTEM_NAME = "Binance Spot Smart Signal Scanner V4"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -108,6 +109,7 @@ def get_value(
         return default
 
     for name in names:
+
         if isinstance(obj, dict):
             value = obj.get(name)
         else:
@@ -127,10 +129,7 @@ def as_list(value: Any) -> list:
     if isinstance(value, list):
         return value
 
-    if isinstance(value, tuple):
-        return list(value)
-
-    if isinstance(value, set):
+    if isinstance(value, (tuple, set)):
         return list(value)
 
     return [value]
@@ -138,14 +137,18 @@ def as_list(value: Any) -> list:
 
 def symbol_of(obj: Any) -> str:
 
-    value = get_value(obj, "symbol", default="")
+    value = get_value(
+        obj,
+        "symbol",
+        default="",
+    )
 
-    return str(value or "").upper()
+    return str(value or "").upper().strip()
 
 
 def is_spot_usdt_symbol(symbol: str) -> bool:
 
-    symbol = str(symbol or "").upper()
+    symbol = str(symbol or "").upper().strip()
 
     if not symbol.endswith("USDT"):
         return False
@@ -166,6 +169,43 @@ def is_spot_usdt_symbol(symbol: str) -> bool:
     return True
 
 
+def is_approved_buy_signal(signal: Any) -> bool:
+
+    symbol = symbol_of(signal)
+
+    if not is_spot_usdt_symbol(symbol):
+        return False
+
+    side = str(
+        get_value(
+            signal,
+            "side",
+            "direction",
+            default="BUY",
+        )
+    ).upper().strip()
+
+    if side not in ("BUY", "LONG"):
+        return False
+
+    classification = str(
+        get_value(
+            signal,
+            "classification",
+            "signal_type",
+            default="",
+        )
+    ).upper().strip()
+
+    if classification not in (
+        "STRONG BUY",
+        "EXCELLENT BUY",
+    ):
+        return False
+
+    return True
+
+
 def call_with_supported_kwargs(
     function: Callable,
     **kwargs,
@@ -173,20 +213,20 @@ def call_with_supported_kwargs(
     """
     Pass only supported keyword arguments.
 
-    This avoids passing unknown parameters to an engine.
-    It does not invent missing required arguments.
+    Required arguments are not fabricated.
     """
 
     try:
         signature = inspect.signature(function)
+
     except (TypeError, ValueError):
         return function(**kwargs)
 
     parameters = signature.parameters
 
     accepts_kwargs = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD
-        for p in parameters.values()
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
     )
 
     if accepts_kwargs:
@@ -205,6 +245,7 @@ def load_module(module_name: str):
 
     try:
         return importlib.import_module(module_name)
+
     except Exception as exc:
         raise StartupError(
             f"Cannot import module '{module_name}': {exc}"
@@ -215,9 +256,11 @@ def load_class(
     module_name: str,
     class_names: tuple[str, ...],
 ):
+
     module = load_module(module_name)
 
     for class_name in class_names:
+
         cls = getattr(module, class_name, None)
 
         if inspect.isclass(cls):
@@ -236,6 +279,7 @@ def resolve_method(
 ) -> Callable:
 
     for method_name in method_names:
+
         method = getattr(instance, method_name, None)
 
         if callable(method):
@@ -265,6 +309,7 @@ def call_engine(
             method,
             **kwargs,
         )
+
     except Exception as exc:
         raise IntegrationError(
             f"{component_name} execution failed: {exc}"
@@ -279,6 +324,23 @@ def require_result(value: Any, stage_name: str):
         )
 
     return value
+
+
+def env_bool(value: Any, default: bool = False) -> bool:
+
+    if value is None:
+        return default
+
+    if isinstance(value, bool):
+        return value
+
+    return str(value).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+        "enabled",
+    )
 
 
 # =========================================================
@@ -340,19 +402,32 @@ def load_runtime_config() -> RuntimeConfig:
 
     try:
         config_module = importlib.import_module("config")
-    except Exception:
+
+    except Exception as exc:
+        logger.warning(
+            "config.py could not be imported; "
+            "environment variables will be used: %s",
+            exc,
+        )
         config_module = None
 
     def config_value(names, default):
 
         if config_module is not None:
+
             for name in names:
-                value = getattr(config_module, name, None)
+
+                value = getattr(
+                    config_module,
+                    name,
+                    None,
+                )
 
                 if value is not None:
                     return value
 
         for name in names:
+
             value = os.getenv(name)
 
             if value is not None:
@@ -361,17 +436,26 @@ def load_runtime_config() -> RuntimeConfig:
         return default
 
     capital = config_value(
-        ("SCANNER_CAPITAL_USDT", "CAPITAL_USDT"),
+        (
+            "SCANNER_CAPITAL_USDT",
+            "CAPITAL_USDT",
+        ),
         100.0,
     )
 
     risk = config_value(
-        ("RISK_PERCENT", "MAX_RISK_PERCENT"),
+        (
+            "RISK_PERCENT",
+            "MAX_RISK_PERCENT",
+        ),
         1.0,
     )
 
     allocation = config_value(
-        ("ALLOCATION_PERCENT", "MAX_ALLOCATION_PERCENT"),
+        (
+            "ALLOCATION_PERCENT",
+            "MAX_ALLOCATION_PERCENT",
+        ),
         50.0,
     )
 
@@ -381,11 +465,15 @@ def load_runtime_config() -> RuntimeConfig:
     )
 
     signals = config_value(
-        ("MAX_SIGNALS_PER_RUN", "MAX_SIGNALS"),
+        (
+            "MAX_SIGNALS_PER_RUN",
+            "MAX_SIGNALS",
+        ),
         3,
     )
 
     try:
+
         runtime = RuntimeConfig(
             max_candidates=int(candidates),
             max_signals=int(signals),
@@ -393,7 +481,9 @@ def load_runtime_config() -> RuntimeConfig:
             risk_percent=float(risk),
             allocation_percent=float(allocation),
         )
+
     except (TypeError, ValueError) as exc:
+
         raise StartupError(
             f"Invalid runtime configuration: {exc}"
         ) from exc
@@ -428,6 +518,9 @@ class EngineContainer:
         self.signal_validator = None
         self.signal_ranker = None
 
+        # Must be connected to a real duplicate-check service.
+        self.signal_tracker = None
+
         self.scanner = None
 
     @staticmethod
@@ -437,10 +530,14 @@ class EngineContainer:
         component_name: str,
     ):
 
-        cls = load_class(module_name, class_names)
+        cls = load_class(
+            module_name,
+            class_names,
+        )
 
         try:
             return cls()
+
         except Exception as exc:
             raise StartupError(
                 f"Cannot initialize {component_name}: {exc}"
@@ -470,37 +567,56 @@ class EngineContainer:
 
         self.btc_regime = self._create(
             "btc_regime",
-            ("BTCRegimeEngine", "BTCRegimeAnalyzer", "BTCRegime"),
+            (
+                "BTCRegimeEngine",
+                "BTCRegimeAnalyzer",
+                "BTCRegime",
+            ),
             "BTC Regime Engine",
         )
 
         self.technical_engine = self._create(
             "technical_engine",
-            ("TechnicalEngine", "TechnicalAnalyzer"),
+            (
+                "TechnicalEngine",
+                "TechnicalAnalyzer",
+            ),
             "Technical Engine",
         )
 
         self.structure_engine = self._create(
             "structure_engine",
-            ("StructureEngine", "StructureAnalyzer"),
+            (
+                "StructureEngine",
+                "StructureAnalyzer",
+            ),
             "Structure Engine",
         )
 
         self.volume_engine = self._create(
             "volume_engine",
-            ("VolumeEngine", "VolumeAnalyzer"),
+            (
+                "VolumeEngine",
+                "VolumeAnalyzer",
+            ),
             "Volume Engine",
         )
 
         self.liquidity_engine = self._create(
             "liquidity_engine",
-            ("LiquidityEngine", "LiquidityAnalyzer"),
+            (
+                "LiquidityEngine",
+                "LiquidityAnalyzer",
+            ),
             "Liquidity Engine",
         )
 
         self.fundamental_engine = self._create(
             "fundamental_engine",
-            ("FundamentalEngine", "FundamentalAnalyzer"),
+            (
+                "FundamentalEngine",
+                "FundamentalAnalyzer",
+            ),
             "Fundamental Engine",
         )
 
@@ -530,7 +646,10 @@ class EngineContainer:
 
         self.signal_ranker = self._create(
             "signal_ranker",
-            ("SignalRanker", "SignalRankingEngine"),
+            (
+                "SignalRanker",
+                "SignalRankingEngine",
+            ),
             "Signal Ranker",
         )
 
@@ -573,7 +692,10 @@ class PipelineHandlers:
         snapshots = self.e.market_data.get_all_market_tickers()
 
         snapshots = as_list(
-            require_result(snapshots, "fetch_market")
+            require_result(
+                snapshots,
+                "fetch_market",
+            )
         )
 
         if not snapshots:
@@ -599,14 +721,22 @@ class PipelineHandlers:
             max_candidates=self.config.max_candidates,
         )
 
-        result = require_result(result, "select_coins")
+        result = require_result(
+            result,
+            "select_coins",
+        )
 
         candidates = as_list(
-            get_value(result, "candidates", default=[])
+            get_value(
+                result,
+                "candidates",
+                default=[],
+            )
         )
 
         candidates = [
-            item for item in candidates
+            item
+            for item in candidates
             if is_spot_usdt_symbol(symbol_of(item))
         ]
 
@@ -621,9 +751,15 @@ class PipelineHandlers:
 
     def filter_market(self, context: dict) -> dict:
 
-        candidates = context.get("selected_candidates", [])
+        candidates = context.get(
+            "selected_candidates",
+            [],
+        )
 
-        snapshots = context.get("market_data", [])
+        snapshots = context.get(
+            "market_data",
+            [],
+        )
 
         snapshots_by_symbol = {
             symbol_of(item): item
@@ -636,14 +772,22 @@ class PipelineHandlers:
             snapshots_by_symbol=snapshots_by_symbol,
         )
 
-        result = require_result(result, "filter_market")
+        result = require_result(
+            result,
+            "filter_market",
+        )
 
         accepted = as_list(
-            get_value(result, "accepted", default=[])
+            get_value(
+                result,
+                "accepted",
+                default=[],
+            )
         )
 
         accepted = [
-            item for item in accepted
+            item
+            for item in accepted
             if is_spot_usdt_symbol(symbol_of(item))
         ]
 
@@ -663,11 +807,13 @@ class PipelineHandlers:
 
         for timeframe in self.config.btc_timeframes:
 
-            candles[timeframe] = self.e.market_data.get_klines(
-                "BTCUSDT",
-                timeframe,
-                limit=300,
-                closed_only=True,
+            candles[timeframe] = (
+                self.e.market_data.get_klines(
+                    "BTCUSDT",
+                    timeframe,
+                    limit=300,
+                    closed_only=True,
+                )
             )
 
             if not candles[timeframe]:
@@ -691,7 +837,10 @@ class PipelineHandlers:
             timeframes=candles,
         )
 
-        result = require_result(result, "analyze_btc")
+        result = require_result(
+            result,
+            "analyze_btc",
+        )
 
         permission = get_value(
             result,
@@ -719,8 +868,15 @@ class PipelineHandlers:
 
     def analyze_candidates(self, context: dict) -> dict:
 
-        candidates = context.get("filtered_candidates", [])
-        snapshots = context.get("snapshots_by_symbol", {})
+        candidates = context.get(
+            "filtered_candidates",
+            [],
+        )
+
+        snapshots = context.get(
+            "snapshots_by_symbol",
+            {},
+        )
 
         results = []
 
@@ -746,7 +902,10 @@ class PipelineHandlers:
                     )
                 )
 
-            if not candles.get("5m") or not candles.get("15m"):
+            if (
+                not candles.get("5m")
+                or not candles.get("15m")
+            ):
                 logger.info(
                     "Skipping %s: required closed candles unavailable.",
                     symbol,
@@ -765,14 +924,22 @@ class PipelineHandlers:
 
             technical = call_engine(
                 self.e.technical_engine,
-                ("analyze", "evaluate", "analyze_symbol"),
+                (
+                    "analyze",
+                    "evaluate",
+                    "analyze_symbol",
+                ),
                 "Technical Engine",
                 **common,
             )
 
             structure = call_engine(
                 self.e.structure_engine,
-                ("analyze", "evaluate", "analyze_structure"),
+                (
+                    "analyze",
+                    "evaluate",
+                    "analyze_structure",
+                ),
                 "Structure Engine",
                 **common,
                 technical=technical,
@@ -780,21 +947,33 @@ class PipelineHandlers:
 
             volume = call_engine(
                 self.e.volume_engine,
-                ("analyze", "evaluate", "analyze_volume"),
+                (
+                    "analyze",
+                    "evaluate",
+                    "analyze_volume",
+                ),
                 "Volume Engine",
                 **common,
             )
 
             liquidity = call_engine(
                 self.e.liquidity_engine,
-                ("analyze", "evaluate", "analyze_liquidity"),
+                (
+                    "analyze",
+                    "evaluate",
+                    "analyze_liquidity",
+                ),
                 "Liquidity Engine",
                 **common,
             )
 
             fundamental = call_engine(
                 self.e.fundamental_engine,
-                ("analyze", "evaluate", "analyze_fundamentals"),
+                (
+                    "analyze",
+                    "evaluate",
+                    "analyze_fundamentals",
+                ),
                 "Fundamental Engine",
                 **common,
             )
@@ -804,20 +983,30 @@ class PipelineHandlers:
                 "candidate": candidate,
                 "market": snapshot,
                 "candles": candles,
+
                 "technical": require_result(
-                    technical, f"{symbol} technical"
+                    technical,
+                    f"{symbol} technical",
                 ),
+
                 "structure": require_result(
-                    structure, f"{symbol} structure"
+                    structure,
+                    f"{symbol} structure",
                 ),
+
                 "volume": require_result(
-                    volume, f"{symbol} volume"
+                    volume,
+                    f"{symbol} volume",
                 ),
+
                 "liquidity": require_result(
-                    liquidity, f"{symbol} liquidity"
+                    liquidity,
+                    f"{symbol} liquidity",
                 ),
+
                 "fundamental": require_result(
-                    fundamental, f"{symbol} fundamental"
+                    fundamental,
+                    f"{symbol} fundamental",
                 ),
             })
 
@@ -831,7 +1020,10 @@ class PipelineHandlers:
 
     def build_entries(self, context: dict) -> dict:
 
-        analysis_results = context.get("analysis_results", [])
+        analysis_results = context.get(
+            "analysis_results",
+            [],
+        )
 
         entry_plans = []
         scored_candidates = []
@@ -867,14 +1059,17 @@ class PipelineHandlers:
             )
 
             entry_plan = require_result(
-                entry_plan, f"{symbol} entry plan"
+                entry_plan,
+                f"{symbol} entry plan",
             )
 
-            if get_value(entry_plan, "valid", default=False) is not True:
+            if get_value(
+                entry_plan,
+                "valid",
+                default=False,
+            ) is not True:
                 continue
 
-            # Score engine requires all seven layers and explicit gates.
-            # The source engines must provide their own numeric scores.
             layer_scores = {
                 "entry_quality": get_value(
                     entry_plan,
@@ -882,41 +1077,45 @@ class PipelineHandlers:
                     "score",
                     default=None,
                 ),
+
                 "technical": get_value(
                     analysis["technical"],
                     "score",
                     "technical_score",
                     default=None,
                 ),
+
                 "structure": get_value(
                     analysis["structure"],
                     "score",
                     "structure_score",
                     default=None,
                 ),
+
                 "volume": get_value(
                     analysis["volume"],
                     "score",
                     "volume_score",
                     default=None,
                 ),
+
                 "liquidity": get_value(
                     analysis["liquidity"],
                     "score",
                     "liquidity_score",
                     default=None,
                 ),
+
                 "fundamental": get_value(
                     analysis["fundamental"],
                     "score",
                     "fundamental_score",
                     default=None,
                 ),
+
                 "risk_reward": None,
             }
 
-            # Risk/Net R:R is calculated in the next stage.
-            # Do not fabricate a score before actual risk calculation.
             scored_candidates.append({
                 **analysis,
                 "entry_plan": entry_plan,
@@ -938,7 +1137,10 @@ class PipelineHandlers:
 
         results = []
 
-        for item in context.get("scored_candidates", []):
+        for item in context.get(
+            "scored_candidates",
+            [],
+        ):
 
             symbol = item["symbol"]
             entry_plan = item["entry_plan"]
@@ -951,7 +1153,10 @@ class PipelineHandlers:
                 allocation_percent=self.config.allocation_percent,
             )
 
-            risk = require_result(risk, f"{symbol} risk")
+            risk = require_result(
+                risk,
+                f"{symbol} risk",
+            )
 
             if (
                 get_value(risk, "valid", default=False) is not True
@@ -962,17 +1167,35 @@ class PipelineHandlers:
             layers = dict(item["layer_scores"])
 
             net_rr = get_value(
-                risk, "net_rr_t2", "net_rr", default=None
+                risk,
+                "net_rr_t2",
+                "net_rr",
+                default=None,
             )
 
             if net_rr is None:
                 continue
 
-            # Convert actual T2 Net R:R to a bounded 0-100 score.
+            try:
+                net_rr = float(net_rr)
+
+            except (TypeError, ValueError):
+                logger.warning(
+                    "%s skipped: invalid Net R:R value.",
+                    symbol,
+                )
+                continue
+
+            if net_rr <= 0:
+                continue
+
             # 3.0R or higher maps to 100.
             layers["risk_reward"] = min(
                 100.0,
-                max(0.0, float(net_rr) / 3.0 * 100.0),
+                max(
+                    0.0,
+                    net_rr / 3.0 * 100.0,
+                ),
             )
 
             if any(
@@ -985,6 +1208,15 @@ class PipelineHandlers:
                 )
                 continue
 
+            liquidity_valid = (
+                get_value(
+                    item["liquidity"],
+                    "valid",
+                    "approved",
+                    default=False,
+                ) is True
+            )
+
             score_input = {
                 "symbol": symbol,
                 "layer_scores": layers,
@@ -992,25 +1224,18 @@ class PipelineHandlers:
                 "spot_pair_valid": is_spot_usdt_symbol(symbol),
                 "entry_valid": True,
                 "risk_valid": True,
-                "liquidity_valid": (
-                    get_value(
-                        item["liquidity"],
-                        "valid",
-                        "approved",
-                        default=False,
-                    ) is True
-                    or get_value(
-                        item["liquidity"],
-                        "approved",
-                        default=False,
-                    ) is True
-                ),
+                "liquidity_valid": liquidity_valid,
                 "btc_permission": context["btc_permission"],
             }
 
             scoring = call_engine(
                 self.e.scoring_engine,
-                ("score", "evaluate", "calculate", "calculate_score"),
+                (
+                    "score",
+                    "evaluate",
+                    "calculate",
+                    "calculate_score",
+                ),
                 "Scoring Engine",
                 candidate=score_input,
                 data=score_input,
@@ -1018,7 +1243,8 @@ class PipelineHandlers:
             )
 
             scoring = require_result(
-                scoring, f"{symbol} scoring"
+                scoring,
+                f"{symbol} scoring",
             )
 
             results.append({
@@ -1030,7 +1256,8 @@ class PipelineHandlers:
 
         return {
             "risk_results": [
-                item["risk_result"] for item in results
+                item["risk_result"]
+                for item in results
             ],
             "risk_scored_candidates": results,
         }
@@ -1043,24 +1270,30 @@ class PipelineHandlers:
 
         validated = []
 
-        for item in context.get("risk_scored_candidates", []):
+        for item in context.get(
+            "risk_scored_candidates",
+            [],
+        ):
 
             symbol = item["symbol"]
 
             market = item["market"]
             liquidity = item["liquidity"]
 
-            duplicate_check = False
+            tracker = getattr(
+                self.e,
+                "signal_tracker",
+                None,
+            )
 
-            # Fail closed until a real duplicate-check service
-            # is connected. No signal is approved by assumption.
-            tracker = getattr(self.e, "signal_tracker", None)
-
+            # Fail closed: no tracker means no signal approval.
             if tracker is None:
+
                 logger.warning(
                     "%s skipped: duplicate-check service not connected.",
                     symbol,
                 )
+
                 continue
 
             duplicate_method = resolve_method(
@@ -1078,7 +1311,12 @@ class PipelineHandlers:
                 symbol=symbol,
             )
 
+            # Only the exact boolean False allows continuation.
             if duplicate_check is not False:
+                logger.info(
+                    "%s skipped: duplicate check did not return False.",
+                    symbol,
+                )
                 continue
 
             validation = self.e.signal_validator.validate(
@@ -1096,11 +1334,15 @@ class PipelineHandlers:
             )
 
             validation = require_result(
-                validation, f"{symbol} validation"
+                validation,
+                f"{symbol} validation",
             )
 
             if get_value(
-                validation, "valid", "approved", default=False
+                validation,
+                "valid",
+                "approved",
+                default=False,
             ) is not True:
                 continue
 
@@ -1119,7 +1361,10 @@ class PipelineHandlers:
 
     def rank_signals(self, context: dict) -> dict:
 
-        signals = context.get("validated_signals", [])
+        signals = context.get(
+            "validated_signals",
+            [],
+        )
 
         if not signals:
             return {
@@ -1142,7 +1387,10 @@ class PipelineHandlers:
             limit=self.config.max_signals,
         )
 
-        result = require_result(result, "rank_signals")
+        result = require_result(
+            result,
+            "rank_signals",
+        )
 
         ranked = as_list(
             get_value(
@@ -1154,45 +1402,15 @@ class PipelineHandlers:
             )
         )
 
-        safe_signals = []
+        safe_signals = [
+            signal
+            for signal in ranked
+            if is_approved_buy_signal(signal)
+        ]
 
-        for signal in ranked:
-
-            symbol = symbol_of(signal)
-
-            if not is_spot_usdt_symbol(symbol):
-                continue
-
-            side = str(
-                get_value(
-                    signal,
-                    "side",
-                    "direction",
-                    default="BUY",
-                )
-            ).upper()
-
-            if side not in ("BUY", "LONG"):
-                continue
-
-            classification = str(
-                get_value(
-                    signal,
-                    "classification",
-                    "signal_type",
-                    default="",
-                )
-            ).upper()
-
-            if classification not in (
-                "STRONG BUY",
-                "EXCELLENT BUY",
-            ):
-                continue
-
-            safe_signals.append(signal)
-
-        safe_signals = safe_signals[:self.config.max_signals]
+        safe_signals = safe_signals[
+            :self.config.max_signals
+        ]
 
         return {
             "ranked_signals": safe_signals,
@@ -1216,6 +1434,7 @@ def create_scanner(handlers: PipelineHandlers):
             stage_handlers=handlers.handlers,
             max_signals=handlers.config.max_signals,
         )
+
     except TypeError as exc:
         raise IntegrationError(
             "Scanner constructor does not match the expected "
@@ -1240,8 +1459,15 @@ class V4Application:
 
     def initialize(self):
 
-        logger.info("%s starting.", SYSTEM_NAME)
-        logger.info("Version: %s", VERSION)
+        logger.info(
+            "%s starting.",
+            SYSTEM_NAME,
+        )
+
+        logger.info(
+            "Version: %s",
+            VERSION,
+        )
 
         self.engines.initialize()
 
@@ -1250,12 +1476,140 @@ class V4Application:
             self.config,
         )
 
-        self.engines.scanner = create_scanner(handlers)
+        self.engines.scanner = create_scanner(
+            handlers
+        )
 
         logger.info(
             "Scanner initialized. Maximum signals: %s",
             self.config.max_signals,
         )
+
+        logger.info(
+            "Capital: %.2f USDT | Risk: %.2f%% | Allocation: %.2f%%",
+            self.config.capital_usdt,
+            self.config.risk_percent,
+            self.config.allocation_percent,
+        )
+
+    # -----------------------------------------------------
+    # Telegram Configuration
+    # -----------------------------------------------------
+
+    def telegram_is_enabled(self) -> bool:
+
+        try:
+            config_module = importlib.import_module(
+                "config"
+            )
+
+            enabled = getattr(
+                config_module,
+                "TELEGRAM_ENABLED",
+                None,
+            )
+
+            if enabled is not None:
+                return env_bool(enabled)
+
+        except Exception as exc:
+            logger.warning(
+                "Could not read TELEGRAM_ENABLED from config.py: %s",
+                exc,
+            )
+
+        return env_bool(
+            os.getenv("TELEGRAM_ENABLED"),
+            default=True,
+        )
+
+    # -----------------------------------------------------
+    # Telegram Notifications
+    # -----------------------------------------------------
+
+    def send_telegram_notifications(
+        self,
+        signals: list,
+    ) -> int:
+        """
+        Telegram failure must never stop scanner execution.
+        """
+
+        if not signals:
+            logger.info(
+                "No approved signals to send to Telegram."
+            )
+            return 0
+
+        if not self.telegram_is_enabled():
+            logger.info(
+                "Telegram notifications are disabled."
+            )
+            return 0
+
+        safe_signals = [
+            signal
+            for signal in signals
+            if is_approved_buy_signal(signal)
+        ]
+
+        if not safe_signals:
+            logger.warning(
+                "Telegram skipped: no valid Spot BUY signals."
+            )
+            return 0
+
+        try:
+            telegram_module = importlib.import_module(
+                "telegram_bot"
+            )
+
+            send_method = getattr(
+                telegram_module,
+                "send_signals",
+                None,
+            )
+
+            if not callable(send_method):
+                logger.error(
+                    "Telegram send_signals() method not found."
+                )
+                return 0
+
+            result = send_method(safe_signals)
+
+            if isinstance(result, bool):
+                sent_count = int(result)
+
+            elif isinstance(result, int):
+                sent_count = max(0, result)
+
+            else:
+                logger.warning(
+                    "Telegram returned an unexpected result type: %s",
+                    type(result).__name__,
+                )
+                sent_count = 0
+
+            logger.info(
+                "Telegram notification completed. "
+                "Reported sent count: %d",
+                sent_count,
+            )
+
+            return sent_count
+
+        except Exception:
+            logger.exception(
+                "Telegram notification failed. "
+                "Scanner will continue safely."
+            )
+
+            return 0
+
+    # -----------------------------------------------------
+    # Run Scanner
+    # -----------------------------------------------------
 
     def run(self):
 
@@ -1266,7 +1620,11 @@ class V4Application:
 
         run_method = resolve_method(
             self.engines.scanner,
-            ("run", "execute", "scan"),
+            (
+                "run",
+                "execute",
+                "scan",
+            ),
             "Scanner",
         )
 
@@ -1287,32 +1645,67 @@ class V4Application:
             )
         )
 
+        # Final safety filter before notification.
+        safe_signals = [
+            signal
+            for signal in signals
+            if is_approved_buy_signal(signal)
+        ]
+
+        safe_signals = safe_signals[
+            :self.config.max_signals
+        ]
+
         logger.info(
-            "Scanner run completed. Signals: %d",
-            len(signals),
+            "Scanner run completed. "
+            "Approved Spot BUY signals: %d",
+            len(safe_signals),
         )
 
+        if safe_signals:
+            self.send_telegram_notifications(
+                safe_signals
+            )
+
+        else:
+            logger.info(
+                "No approved signals available for notification."
+            )
+
         return result
+
+    # -----------------------------------------------------
+    # Shutdown
+    # -----------------------------------------------------
 
     def close(self):
 
         market_data = self.engines.market_data
 
         if market_data is not None:
+
             close_method = getattr(
-                market_data, "close", None
+                market_data,
+                "close",
+                None,
             )
 
             if callable(close_method):
+
                 try:
                     close_method()
+
                 except Exception:
                     logger.exception(
                         "Market data shutdown error."
                     )
 
 
-def main():
+# =========================================================
+# APPLICATION ENTRY POINT
+# =========================================================
+
+def main() -> int:
 
     app = V4Application()
 
