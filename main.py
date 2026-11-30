@@ -1,362 +1,1343 @@
 
 """
-Binance Spot Smart Signal Scanner V4
-Main Application Entry Point
+File: main.py
+System: Binance Spot Smart Signal Scanner V4
+Version: 4.0.1
+Python: 3.11+
 
-Version: 1.0.0
+Purpose:
+- Main application entry point.
+- Connect the nine scanner pipeline stages.
+- Keep all processing Binance Spot USDT BUY-only.
+- Enforce fail-closed behavior when an engine interface is missing.
+- No order execution.
 
-Responsibilities:
-- Application startup
-- Environment validation
-- Core module preflight
-- Safe scanner initialization boundary
-- Clear failure reporting
+Pipeline:
+1. fetch_market
+2. select_coins
+3. filter_market
+4. analyze_btc
+5. analyze_candidates
+6. build_entries
+7. calculate_risk
+8. validate_signals
+9. rank_signals
 
-No signal is generated unless the complete pipeline
-has been explicitly connected and validated.
+IMPORTANT:
+This file does not assume that unknown engine methods exist.
+Engine method names are resolved from explicit candidate names.
+If an engine cannot be connected, startup stops with a clear error.
 """
 
 from __future__ import annotations
 
 import importlib
+import inspect
 import logging
 import os
 import sys
-from typing import Any
+import traceback
+
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
 
 
-PROJECT_NAME = "Binance Spot Smart Signal Scanner V4"
-PROJECT_VERSION = "4.0.0"
+VERSION = "4.0.1"
+SYSTEM_NAME = "Binance Spot Smart Signal Scanner V4"
 
-LOGGER_NAME = "v4.main"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-CORE_MODULES = (
-    "config",
-    "logger",
-    "models",
-    "utils",
-    "binance_client",
-    "market_data",
-    "orderbook_engine",
-    "data_validator",
-    "coin_selector",
-    "market_filter",
-    "btc_regime",
-    "technical_engine",
-    "structure_engine",
-    "volume_engine",
-    "liquidity_engine",
-    "fundamental_engine",
-    "scoring_engine",
-    "entry_engine",
-    "risk_manager",
-    "signal_validator",
-    "signal_ranker",
-    "scanner",
-    "telegram_bot",
-    "message_formatter",
-    "signal_tracker",
-    "signal_analytics",
-    "backtest_engine",
-    "performance_metrics",
-)
-
-REQUIRED_ENVIRONMENT = (
-    "TELEGRAM_BOT_TOKEN",
-    "TELEGRAM_CHAT_ID",
-)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
 
-class StartupError(RuntimeError):
-    """Raised when the application cannot start safely."""
-
+# =========================================================
+# LOGGING
+# =========================================================
 
 def setup_logging() -> logging.Logger:
-    """
-    Initialize application logging.
+    logger = logging.getLogger("spot_scanner_v4")
 
-    Uses project logger when available.
-    Falls back to standard Python logging.
+    if logger.handlers:
+        return logger
+
+    logger.setLevel(logging.INFO)
+
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(message)s"
+    )
+
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+
+    logger.addHandler(console)
+
+    return logger
+
+
+logger = setup_logging()
+
+
+# =========================================================
+# EXCEPTIONS
+# =========================================================
+
+class StartupError(RuntimeError):
+    pass
+
+
+class IntegrationError(RuntimeError):
+    pass
+
+
+class PipelineError(RuntimeError):
+    pass
+
+
+# =========================================================
+# GENERAL HELPERS
+# =========================================================
+
+def get_value(
+    obj: Any,
+    *names: str,
+    default: Any = None,
+) -> Any:
+
+    if obj is None:
+        return default
+
+    for name in names:
+        if isinstance(obj, dict):
+            value = obj.get(name)
+        else:
+            value = getattr(obj, name, None)
+
+        if value is not None:
+            return value
+
+    return default
+
+
+def as_list(value: Any) -> list:
+
+    if value is None:
+        return []
+
+    if isinstance(value, list):
+        return value
+
+    if isinstance(value, tuple):
+        return list(value)
+
+    if isinstance(value, set):
+        return list(value)
+
+    return [value]
+
+
+def symbol_of(obj: Any) -> str:
+
+    value = get_value(obj, "symbol", default="")
+
+    return str(value or "").upper()
+
+
+def is_spot_usdt_symbol(symbol: str) -> bool:
+
+    symbol = str(symbol or "").upper()
+
+    if not symbol.endswith("USDT"):
+        return False
+
+    if len(symbol) <= 4:
+        return False
+
+    blocked_suffixes = (
+        "UPUSDT",
+        "DOWNUSDT",
+        "BULLUSDT",
+        "BEARUSDT",
+    )
+
+    if symbol.endswith(blocked_suffixes):
+        return False
+
+    return True
+
+
+def call_with_supported_kwargs(
+    function: Callable,
+    **kwargs,
+) -> Any:
     """
+    Pass only supported keyword arguments.
+
+    This avoids passing unknown parameters to an engine.
+    It does not invent missing required arguments.
+    """
+
     try:
-        logger_module = importlib.import_module("logger")
+        signature = inspect.signature(function)
+    except (TypeError, ValueError):
+        return function(**kwargs)
 
-        setup_function = getattr(
-            logger_module,
-            "setup_logger",
-            None,
-        )
+    parameters = signature.parameters
 
-        if callable(setup_function):
-            result = setup_function(LOGGER_NAME)
-
-            if isinstance(result, logging.Logger):
-                return result
-
-        get_function = getattr(
-            logger_module,
-            "get_logger",
-            None,
-        )
-
-        if callable(get_function):
-            result = get_function(LOGGER_NAME)
-
-            if isinstance(result, logging.Logger):
-                return result
-
-    except Exception:
-        pass
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format=(
-            "%(asctime)s | %(levelname)s | "
-            "%(name)s | %(message)s"
-        ),
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in parameters.values()
     )
 
-    return logging.getLogger(LOGGER_NAME)
+    if accepts_kwargs:
+        return function(**kwargs)
+
+    filtered = {
+        key: value
+        for key, value in kwargs.items()
+        if key in parameters
+    }
+
+    return function(**filtered)
 
 
-def import_core_modules(
-    logger: logging.Logger,
-) -> dict[str, Any]:
-    """
-    Import all required project modules.
+def load_module(module_name: str):
 
-    Returns:
-        Dictionary containing imported modules.
-
-    Raises:
-        StartupError if any required module fails.
-    """
-    imported = {}
-    failures = []
-
-    for module_name in CORE_MODULES:
-        try:
-            imported[module_name] = importlib.import_module(
-                module_name
-            )
-
-            logger.info(
-                "Module loaded: %s",
-                module_name,
-            )
-
-        except Exception as exc:
-            failures.append(
-                f"{module_name}: {type(exc).__name__}: {exc}"
-            )
-
-            logger.exception(
-                "Module import failed: %s",
-                module_name,
-            )
-
-    if failures:
-        details = "\n".join(failures)
-
+    try:
+        return importlib.import_module(module_name)
+    except Exception as exc:
         raise StartupError(
-            "Core module import validation failed:\n"
-            + details
-        )
-
-    return imported
+            f"Cannot import module '{module_name}': {exc}"
+        ) from exc
 
 
-def validate_configuration(
-    modules: dict[str, Any],
-    logger: logging.Logger,
-) -> None:
-    """
-    Perform basic configuration validation.
+def load_class(
+    module_name: str,
+    class_names: tuple[str, ...],
+):
+    module = load_module(module_name)
 
-    Does not print or expose secret values.
-    """
-    config = modules.get("config")
+    for class_name in class_names:
+        cls = getattr(module, class_name, None)
 
-    if config is None:
-        raise StartupError(
-            "Configuration module is unavailable."
-        )
-
-    spot_only = None
-
-    for attribute in (
-        "SPOT_ONLY",
-        "BINANCE_SPOT_ONLY",
-        "SPOT_TRADING_ONLY",
-    ):
-        if hasattr(config, attribute):
-            spot_only = getattr(config, attribute)
-            break
-
-    if spot_only is False:
-        raise StartupError(
-            "Spot-only safety configuration is disabled."
-        )
-
-    if spot_only is None:
-        logger.warning(
-            "No recognized explicit Spot-only setting found. "
-            "Final configuration audit is required."
-        )
-
-    base_url = getattr(
-        config,
-        "BINANCE_BASE_URL",
-        None,
-    )
-
-    if base_url is not None:
-        if "binance" not in str(base_url).lower():
-            raise StartupError(
-                "Unexpected Binance API base URL."
-            )
-
-        if "fapi" in str(base_url).lower():
-            raise StartupError(
-                "Futures API endpoint is not permitted."
-            )
-
-    logger.info(
-        "Basic configuration validation completed."
-    )
-
-
-def validate_environment(
-    logger: logging.Logger,
-) -> None:
-    """
-    Check required environment variables.
-
-    Telegram credentials are checked only when Telegram
-    delivery is explicitly enabled.
-    """
-    telegram_enabled = (
-        os.getenv("TELEGRAM_ENABLED", "false")
-        .strip()
-        .lower()
-        in ("1", "true", "yes", "on")
-    )
-
-    if not telegram_enabled:
-        logger.info(
-            "Telegram delivery is disabled."
-        )
-        return
-
-    missing = [
-        name
-        for name in REQUIRED_ENVIRONMENT
-        if not os.getenv(name)
-    ]
-
-    if missing:
-        raise StartupError(
-            "Missing required Telegram environment variables: "
-            + ", ".join(missing)
-        )
-
-    logger.info(
-        "Telegram environment validation completed."
-    )
-
-
-def validate_pipeline_boundary(
-    modules: dict[str, Any],
-    logger: logging.Logger,
-) -> None:
-    """
-    Prevent accidental execution of an unconnected scanner.
-
-    The scanner module currently exposes the orchestration
-    boundary. Its concrete stage handlers must be wired only
-    after verifying every engine's actual public API.
-    """
-    scanner_module = modules.get("scanner")
-
-    if scanner_module is None:
-        raise StartupError(
-            "Scanner module is unavailable."
-        )
-
-    scanner_class = getattr(
-        scanner_module,
-        "Scanner",
-        None,
-    )
-
-    if scanner_class is None:
-        raise StartupError(
-            "Scanner class was not found in scanner.py."
-        )
-
-    logger.info(
-        "Scanner orchestration class found."
-    )
+        if inspect.isclass(cls):
+            return cls
 
     raise StartupError(
-        "Scanner pipeline adapters are not yet connected. "
-        "Execution is intentionally blocked to prevent "
-        "unverified or incomplete trading signals."
+        f"No supported class found in '{module_name}'. "
+        f"Expected one of: {', '.join(class_names)}"
     )
 
 
-def run_preflight() -> int:
-    """
-    Run application startup checks.
+def resolve_method(
+    instance: Any,
+    method_names: tuple[str, ...],
+    component_name: str,
+) -> Callable:
 
-    Returns:
-        0 if preflight succeeds.
-        1 if startup is blocked.
-    """
-    logger = setup_logging()
+    for method_name in method_names:
+        method = getattr(instance, method_name, None)
 
-    logger.info("=" * 60)
-    logger.info("%s", PROJECT_NAME)
-    logger.info("Version: %s", PROJECT_VERSION)
-    logger.info("Mode: Binance Spot only")
-    logger.info("=" * 60)
+        if callable(method):
+            return method
+
+    raise IntegrationError(
+        f"{component_name}: no compatible method found. "
+        f"Expected one of: {', '.join(method_names)}"
+    )
+
+
+def call_engine(
+    instance: Any,
+    method_names: tuple[str, ...],
+    component_name: str,
+    **kwargs,
+) -> Any:
+
+    method = resolve_method(
+        instance,
+        method_names,
+        component_name,
+    )
 
     try:
-        validate_environment(logger)
+        return call_with_supported_kwargs(
+            method,
+            **kwargs,
+        )
+    except Exception as exc:
+        raise IntegrationError(
+            f"{component_name} execution failed: {exc}"
+        ) from exc
 
-        modules = import_core_modules(logger)
 
-        validate_configuration(
-            modules,
-            logger,
+def require_result(value: Any, stage_name: str):
+
+    if value is None:
+        raise PipelineError(
+            f"{stage_name} returned None."
         )
 
-        validate_pipeline_boundary(
-            modules,
-            logger,
+    return value
+
+
+# =========================================================
+# CONFIGURATION
+# =========================================================
+
+@dataclass
+class RuntimeConfig:
+
+    max_candidates: int = 30
+    max_signals: int = 3
+
+    capital_usdt: float = 100.0
+    risk_percent: float = 1.0
+    allocation_percent: float = 50.0
+
+    scan_timeframes: tuple[str, ...] = (
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+    )
+
+    btc_timeframes: tuple[str, ...] = (
+        "15m",
+        "1h",
+        "4h",
+    )
+
+    def validate(self):
+
+        if self.max_candidates < 1:
+            raise StartupError(
+                "MAX_CANDIDATES must be at least 1."
+            )
+
+        if not 1 <= self.max_signals <= 3:
+            raise StartupError(
+                "MAX_SIGNALS must be between 1 and 3."
+            )
+
+        if self.capital_usdt <= 0:
+            raise StartupError(
+                "SCANNER_CAPITAL_USDT must be greater than zero."
+            )
+
+        if not 0 < self.risk_percent <= 1.0:
+            raise StartupError(
+                "Risk percentage must be above 0 and at most 1%."
+            )
+
+        if not 0 < self.allocation_percent <= 100:
+            raise StartupError(
+                "Allocation percentage must be between 0 and 100."
+            )
+
+
+def load_runtime_config() -> RuntimeConfig:
+
+    try:
+        config_module = importlib.import_module("config")
+    except Exception:
+        config_module = None
+
+    def config_value(names, default):
+
+        if config_module is not None:
+            for name in names:
+                value = getattr(config_module, name, None)
+
+                if value is not None:
+                    return value
+
+        for name in names:
+            value = os.getenv(name)
+
+            if value is not None:
+                return value
+
+        return default
+
+    capital = config_value(
+        ("SCANNER_CAPITAL_USDT", "CAPITAL_USDT"),
+        100.0,
+    )
+
+    risk = config_value(
+        ("RISK_PERCENT", "MAX_RISK_PERCENT"),
+        1.0,
+    )
+
+    allocation = config_value(
+        ("ALLOCATION_PERCENT", "MAX_ALLOCATION_PERCENT"),
+        50.0,
+    )
+
+    candidates = config_value(
+        ("MAX_CANDIDATES",),
+        30,
+    )
+
+    signals = config_value(
+        ("MAX_SIGNALS_PER_RUN", "MAX_SIGNALS"),
+        3,
+    )
+
+    try:
+        runtime = RuntimeConfig(
+            max_candidates=int(candidates),
+            max_signals=int(signals),
+            capital_usdt=float(capital),
+            risk_percent=float(risk),
+            allocation_percent=float(allocation),
+        )
+    except (TypeError, ValueError) as exc:
+        raise StartupError(
+            f"Invalid runtime configuration: {exc}"
+        ) from exc
+
+    runtime.validate()
+
+    return runtime
+
+
+# =========================================================
+# ENGINE CONTAINER
+# =========================================================
+
+class EngineContainer:
+
+    def __init__(self):
+
+        self.market_data = None
+        self.coin_selector = None
+        self.market_filter = None
+        self.btc_regime = None
+
+        self.technical_engine = None
+        self.structure_engine = None
+        self.volume_engine = None
+        self.liquidity_engine = None
+        self.fundamental_engine = None
+
+        self.entry_engine = None
+        self.risk_manager = None
+        self.scoring_engine = None
+        self.signal_validator = None
+        self.signal_ranker = None
+
+        self.scanner = None
+
+    @staticmethod
+    def _create(
+        module_name: str,
+        class_names: tuple[str, ...],
+        component_name: str,
+    ):
+
+        cls = load_class(module_name, class_names)
+
+        try:
+            return cls()
+        except Exception as exc:
+            raise StartupError(
+                f"Cannot initialize {component_name}: {exc}"
+            ) from exc
+
+    def initialize(self):
+
+        logger.info("Initializing V4 engines.")
+
+        self.market_data = self._create(
+            "market_data",
+            ("MarketDataService",),
+            "MarketDataService",
         )
 
-        return 0
+        self.coin_selector = self._create(
+            "coin_selector",
+            ("CoinSelector",),
+            "CoinSelector",
+        )
 
-    except StartupError as exc:
+        self.market_filter = self._create(
+            "market_filter",
+            ("MarketFilter",),
+            "MarketFilter",
+        )
+
+        self.btc_regime = self._create(
+            "btc_regime",
+            ("BTCRegimeEngine", "BTCRegimeAnalyzer", "BTCRegime"),
+            "BTC Regime Engine",
+        )
+
+        self.technical_engine = self._create(
+            "technical_engine",
+            ("TechnicalEngine", "TechnicalAnalyzer"),
+            "Technical Engine",
+        )
+
+        self.structure_engine = self._create(
+            "structure_engine",
+            ("StructureEngine", "StructureAnalyzer"),
+            "Structure Engine",
+        )
+
+        self.volume_engine = self._create(
+            "volume_engine",
+            ("VolumeEngine", "VolumeAnalyzer"),
+            "Volume Engine",
+        )
+
+        self.liquidity_engine = self._create(
+            "liquidity_engine",
+            ("LiquidityEngine", "LiquidityAnalyzer"),
+            "Liquidity Engine",
+        )
+
+        self.fundamental_engine = self._create(
+            "fundamental_engine",
+            ("FundamentalEngine", "FundamentalAnalyzer"),
+            "Fundamental Engine",
+        )
+
+        self.entry_engine = self._create(
+            "entry_engine",
+            ("EntryEngine",),
+            "Entry Engine",
+        )
+
+        self.risk_manager = self._create(
+            "risk_manager",
+            ("RiskManager",),
+            "Risk Manager",
+        )
+
+        self.scoring_engine = self._create(
+            "scoring_engine",
+            ("ScoringEngine",),
+            "Scoring Engine",
+        )
+
+        self.signal_validator = self._create(
+            "signal_validator",
+            ("SignalValidator",),
+            "Signal Validator",
+        )
+
+        self.signal_ranker = self._create(
+            "signal_ranker",
+            ("SignalRanker", "SignalRankingEngine"),
+            "Signal Ranker",
+        )
+
+        logger.info("Engine initialization completed.")
+
+
+# =========================================================
+# PIPELINE HANDLERS
+# =========================================================
+
+class PipelineHandlers:
+
+    def __init__(
+        self,
+        engines: EngineContainer,
+        config: RuntimeConfig,
+    ):
+
+        self.e = engines
+        self.config = config
+
+        self.handlers = {
+            "fetch_market": self.fetch_market,
+            "select_coins": self.select_coins,
+            "filter_market": self.filter_market,
+            "analyze_btc": self.analyze_btc,
+            "analyze_candidates": self.analyze_candidates,
+            "build_entries": self.build_entries,
+            "calculate_risk": self.calculate_risk,
+            "validate_signals": self.validate_signals,
+            "rank_signals": self.rank_signals,
+        }
+
+    # -----------------------------------------------------
+    # Stage 1: Fetch Market
+    # -----------------------------------------------------
+
+    def fetch_market(self, context: dict) -> dict:
+
+        snapshots = self.e.market_data.get_all_market_tickers()
+
+        snapshots = as_list(
+            require_result(snapshots, "fetch_market")
+        )
+
+        if not snapshots:
+            raise PipelineError(
+                "Market data returned no snapshots."
+            )
+
+        return {
+            "market_data": snapshots,
+            "market_snapshot_count": len(snapshots),
+        }
+
+    # -----------------------------------------------------
+    # Stage 2: Select Coins
+    # -----------------------------------------------------
+
+    def select_coins(self, context: dict) -> dict:
+
+        snapshots = context.get("market_data")
+
+        result = self.e.coin_selector.select_from_snapshots(
+            snapshots,
+            max_candidates=self.config.max_candidates,
+        )
+
+        result = require_result(result, "select_coins")
+
+        candidates = as_list(
+            get_value(result, "candidates", default=[])
+        )
+
+        candidates = [
+            item for item in candidates
+            if is_spot_usdt_symbol(symbol_of(item))
+        ]
+
+        return {
+            "selection_result": result,
+            "selected_candidates": candidates,
+        }
+
+    # -----------------------------------------------------
+    # Stage 3: Filter Market
+    # -----------------------------------------------------
+
+    def filter_market(self, context: dict) -> dict:
+
+        candidates = context.get("selected_candidates", [])
+
+        snapshots = context.get("market_data", [])
+
+        snapshots_by_symbol = {
+            symbol_of(item): item
+            for item in snapshots
+            if symbol_of(item)
+        }
+
+        result = self.e.market_filter.filter_candidates(
+            candidates,
+            snapshots_by_symbol=snapshots_by_symbol,
+        )
+
+        result = require_result(result, "filter_market")
+
+        accepted = as_list(
+            get_value(result, "accepted", default=[])
+        )
+
+        accepted = [
+            item for item in accepted
+            if is_spot_usdt_symbol(symbol_of(item))
+        ]
+
+        return {
+            "market_filter_result": result,
+            "filtered_candidates": accepted,
+            "snapshots_by_symbol": snapshots_by_symbol,
+        }
+
+    # -----------------------------------------------------
+    # Stage 4: Analyze BTC
+    # -----------------------------------------------------
+
+    def analyze_btc(self, context: dict) -> dict:
+
+        candles = {}
+
+        for timeframe in self.config.btc_timeframes:
+
+            candles[timeframe] = self.e.market_data.get_klines(
+                "BTCUSDT",
+                timeframe,
+                limit=300,
+                closed_only=True,
+            )
+
+            if not candles[timeframe]:
+                raise PipelineError(
+                    f"BTC {timeframe} closed candles unavailable."
+                )
+
+        result = call_engine(
+            self.e.btc_regime,
+            (
+                "analyze",
+                "analyze_market",
+                "detect_regime",
+                "evaluate",
+                "get_regime",
+            ),
+            "BTC Regime Engine",
+            symbol="BTCUSDT",
+            candles=candles,
+            candles_by_timeframe=candles,
+            timeframes=candles,
+        )
+
+        result = require_result(result, "analyze_btc")
+
+        permission = get_value(
+            result,
+            "allow_new_longs",
+            "buy_allowed",
+            "allow_long",
+            "long_allowed",
+            default=None,
+        )
+
+        if permission is None:
+            raise PipelineError(
+                "BTC regime result does not expose BUY permission."
+            )
+
+        return {
+            "btc_regime": result,
+            "btc_candles": candles,
+            "btc_permission": bool(permission),
+        }
+
+    # -----------------------------------------------------
+    # Stage 5: Analyze Candidates
+    # -----------------------------------------------------
+
+    def analyze_candidates(self, context: dict) -> dict:
+
+        candidates = context.get("filtered_candidates", [])
+        snapshots = context.get("snapshots_by_symbol", {})
+
+        results = []
+
+        for candidate in candidates:
+
+            symbol = symbol_of(candidate)
+
+            if not is_spot_usdt_symbol(symbol):
+                continue
+
+            snapshot = snapshots.get(symbol)
+
+            candles = {}
+
+            for timeframe in self.config.scan_timeframes:
+
+                candles[timeframe] = (
+                    self.e.market_data.get_klines(
+                        symbol,
+                        timeframe,
+                        limit=300,
+                        closed_only=True,
+                    )
+                )
+
+            if not candles.get("5m") or not candles.get("15m"):
+                logger.info(
+                    "Skipping %s: required closed candles unavailable.",
+                    symbol,
+                )
+                continue
+
+            common = {
+                "symbol": symbol,
+                "candidate": candidate,
+                "market": snapshot,
+                "snapshot": snapshot,
+                "candles": candles,
+                "candles_by_timeframe": candles,
+                "timeframes": candles,
+            }
+
+            technical = call_engine(
+                self.e.technical_engine,
+                ("analyze", "evaluate", "analyze_symbol"),
+                "Technical Engine",
+                **common,
+            )
+
+            structure = call_engine(
+                self.e.structure_engine,
+                ("analyze", "evaluate", "analyze_structure"),
+                "Structure Engine",
+                **common,
+                technical=technical,
+            )
+
+            volume = call_engine(
+                self.e.volume_engine,
+                ("analyze", "evaluate", "analyze_volume"),
+                "Volume Engine",
+                **common,
+            )
+
+            liquidity = call_engine(
+                self.e.liquidity_engine,
+                ("analyze", "evaluate", "analyze_liquidity"),
+                "Liquidity Engine",
+                **common,
+            )
+
+            fundamental = call_engine(
+                self.e.fundamental_engine,
+                ("analyze", "evaluate", "analyze_fundamentals"),
+                "Fundamental Engine",
+                **common,
+            )
+
+            results.append({
+                "symbol": symbol,
+                "candidate": candidate,
+                "market": snapshot,
+                "candles": candles,
+                "technical": require_result(
+                    technical, f"{symbol} technical"
+                ),
+                "structure": require_result(
+                    structure, f"{symbol} structure"
+                ),
+                "volume": require_result(
+                    volume, f"{symbol} volume"
+                ),
+                "liquidity": require_result(
+                    liquidity, f"{symbol} liquidity"
+                ),
+                "fundamental": require_result(
+                    fundamental, f"{symbol} fundamental"
+                ),
+            })
+
+        return {
+            "analysis_results": results,
+        }
+
+    # -----------------------------------------------------
+    # Stage 6: Build Entries and Score
+    # -----------------------------------------------------
+
+    def build_entries(self, context: dict) -> dict:
+
+        analysis_results = context.get("analysis_results", [])
+
+        entry_plans = []
+        scored_candidates = []
+
+        for analysis in analysis_results:
+
+            symbol = analysis["symbol"]
+
+            common = {
+                "symbol": symbol,
+                "candidate": analysis["candidate"],
+                "market": analysis["market"],
+                "candles": analysis["candles"],
+                "technical": analysis["technical"],
+                "structure": analysis["structure"],
+                "volume": analysis["volume"],
+                "liquidity": analysis["liquidity"],
+                "fundamental": analysis["fundamental"],
+                "btc_regime": context["btc_regime"],
+            }
+
+            entry_plan = call_engine(
+                self.e.entry_engine,
+                (
+                    "build_entry",
+                    "build_plan",
+                    "create_entry",
+                    "generate_entry",
+                    "analyze",
+                ),
+                "Entry Engine",
+                **common,
+            )
+
+            entry_plan = require_result(
+                entry_plan, f"{symbol} entry plan"
+            )
+
+            if get_value(entry_plan, "valid", default=False) is not True:
+                continue
+
+            # Score engine requires all seven layers and explicit gates.
+            # The source engines must provide their own numeric scores.
+            layer_scores = {
+                "entry_quality": get_value(
+                    entry_plan,
+                    "entry_quality_score",
+                    "score",
+                    default=None,
+                ),
+                "technical": get_value(
+                    analysis["technical"],
+                    "score",
+                    "technical_score",
+                    default=None,
+                ),
+                "structure": get_value(
+                    analysis["structure"],
+                    "score",
+                    "structure_score",
+                    default=None,
+                ),
+                "volume": get_value(
+                    analysis["volume"],
+                    "score",
+                    "volume_score",
+                    default=None,
+                ),
+                "liquidity": get_value(
+                    analysis["liquidity"],
+                    "score",
+                    "liquidity_score",
+                    default=None,
+                ),
+                "fundamental": get_value(
+                    analysis["fundamental"],
+                    "score",
+                    "fundamental_score",
+                    default=None,
+                ),
+                "risk_reward": None,
+            }
+
+            # Risk/Net R:R is calculated in the next stage.
+            # Do not fabricate a score before actual risk calculation.
+            scored_candidates.append({
+                **analysis,
+                "entry_plan": entry_plan,
+                "layer_scores": layer_scores,
+            })
+
+            entry_plans.append(entry_plan)
+
+        return {
+            "entry_plans": entry_plans,
+            "scored_candidates": scored_candidates,
+        }
+
+    # -----------------------------------------------------
+    # Stage 7: Calculate Risk and Complete Scoring
+    # -----------------------------------------------------
+
+    def calculate_risk(self, context: dict) -> dict:
+
+        results = []
+
+        for item in context.get("scored_candidates", []):
+
+            symbol = item["symbol"]
+            entry_plan = item["entry_plan"]
+
+            risk = self.e.risk_manager.calculate(
+                candidate=item["candidate"],
+                entry_plan=entry_plan,
+                capital_usdt=self.config.capital_usdt,
+                risk_percent=self.config.risk_percent,
+                allocation_percent=self.config.allocation_percent,
+            )
+
+            risk = require_result(risk, f"{symbol} risk")
+
+            if (
+                get_value(risk, "valid", default=False) is not True
+                or get_value(risk, "approved", default=False) is not True
+            ):
+                continue
+
+            layers = dict(item["layer_scores"])
+
+            net_rr = get_value(
+                risk, "net_rr_t2", "net_rr", default=None
+            )
+
+            if net_rr is None:
+                continue
+
+            # Convert actual T2 Net R:R to a bounded 0-100 score.
+            # 3.0R or higher maps to 100.
+            layers["risk_reward"] = min(
+                100.0,
+                max(0.0, float(net_rr) / 3.0 * 100.0),
+            )
+
+            if any(
+                value is None
+                for value in layers.values()
+            ):
+                logger.info(
+                    "Skipping %s: one or more scoring layers missing.",
+                    symbol,
+                )
+                continue
+
+            score_input = {
+                "symbol": symbol,
+                "layer_scores": layers,
+                "data_valid": True,
+                "spot_pair_valid": is_spot_usdt_symbol(symbol),
+                "entry_valid": True,
+                "risk_valid": True,
+                "liquidity_valid": (
+                    get_value(
+                        item["liquidity"],
+                        "valid",
+                        "approved",
+                        default=False,
+                    ) is True
+                    or get_value(
+                        item["liquidity"],
+                        "approved",
+                        default=False,
+                    ) is True
+                ),
+                "btc_permission": context["btc_permission"],
+            }
+
+            scoring = call_engine(
+                self.e.scoring_engine,
+                ("score", "evaluate", "calculate", "calculate_score"),
+                "Scoring Engine",
+                candidate=score_input,
+                data=score_input,
+                **score_input,
+            )
+
+            scoring = require_result(
+                scoring, f"{symbol} scoring"
+            )
+
+            results.append({
+                **item,
+                "risk_result": risk,
+                "layer_scores": layers,
+                "scoring": scoring,
+            })
+
+        return {
+            "risk_results": [
+                item["risk_result"] for item in results
+            ],
+            "risk_scored_candidates": results,
+        }
+
+    # -----------------------------------------------------
+    # Stage 8: Validate Signals
+    # -----------------------------------------------------
+
+    def validate_signals(self, context: dict) -> dict:
+
+        validated = []
+
+        for item in context.get("risk_scored_candidates", []):
+
+            symbol = item["symbol"]
+
+            market = item["market"]
+            liquidity = item["liquidity"]
+
+            duplicate_check = False
+
+            # Fail closed until a real duplicate-check service
+            # is connected. No signal is approved by assumption.
+            tracker = getattr(self.e, "signal_tracker", None)
+
+            if tracker is None:
+                logger.warning(
+                    "%s skipped: duplicate-check service not connected.",
+                    symbol,
+                )
+                continue
+
+            duplicate_method = resolve_method(
+                tracker,
+                (
+                    "is_duplicate",
+                    "check_duplicate",
+                    "has_active_signal",
+                ),
+                "Signal Tracker duplicate check",
+            )
+
+            duplicate_check = call_with_supported_kwargs(
+                duplicate_method,
+                symbol=symbol,
+            )
+
+            if duplicate_check is not False:
+                continue
+
+            validation = self.e.signal_validator.validate(
+                candidate=item["candidate"],
+                market=market,
+                btc_regime=context["btc_regime"],
+                scoring=item["scoring"],
+                entry_plan=item["entry_plan"],
+                risk_result=item["risk_result"],
+                liquidity=liquidity,
+                technical=item["technical"],
+                structure=item["structure"],
+                volume=item["volume"],
+                duplicate_check=False,
+            )
+
+            validation = require_result(
+                validation, f"{symbol} validation"
+            )
+
+            if get_value(
+                validation, "valid", "approved", default=False
+            ) is not True:
+                continue
+
+            validated.append({
+                **item,
+                "validation": validation,
+            })
+
+        return {
+            "validated_signals": validated,
+        }
+
+    # -----------------------------------------------------
+    # Stage 9: Rank Signals
+    # -----------------------------------------------------
+
+    def rank_signals(self, context: dict) -> dict:
+
+        signals = context.get("validated_signals", [])
+
+        if not signals:
+            return {
+                "ranked_signals": [],
+                "signal_count": 0,
+            }
+
+        result = call_engine(
+            self.e.signal_ranker,
+            (
+                "rank",
+                "rank_signals",
+                "sort_signals",
+                "select_top_signals",
+            ),
+            "Signal Ranker",
+            signals=signals,
+            candidates=signals,
+            max_signals=self.config.max_signals,
+            limit=self.config.max_signals,
+        )
+
+        result = require_result(result, "rank_signals")
+
+        ranked = as_list(
+            get_value(
+                result,
+                "signals",
+                "ranked_signals",
+                "results",
+                default=result,
+            )
+        )
+
+        safe_signals = []
+
+        for signal in ranked:
+
+            symbol = symbol_of(signal)
+
+            if not is_spot_usdt_symbol(symbol):
+                continue
+
+            side = str(
+                get_value(
+                    signal,
+                    "side",
+                    "direction",
+                    default="BUY",
+                )
+            ).upper()
+
+            if side not in ("BUY", "LONG"):
+                continue
+
+            classification = str(
+                get_value(
+                    signal,
+                    "classification",
+                    "signal_type",
+                    default="",
+                )
+            ).upper()
+
+            if classification not in (
+                "STRONG BUY",
+                "EXCELLENT BUY",
+            ):
+                continue
+
+            safe_signals.append(signal)
+
+        safe_signals = safe_signals[:self.config.max_signals]
+
+        return {
+            "ranked_signals": safe_signals,
+            "signal_count": len(safe_signals),
+        }
+
+
+# =========================================================
+# SCANNER CONNECTION
+# =========================================================
+
+def create_scanner(handlers: PipelineHandlers):
+
+    cls = load_class(
+        "scanner",
+        ("Scanner",),
+    )
+
+    try:
+        scanner = cls(
+            stage_handlers=handlers.handlers,
+            max_signals=handlers.config.max_signals,
+        )
+    except TypeError as exc:
+        raise IntegrationError(
+            "Scanner constructor does not match the expected "
+            "V4 interface. Expected Scanner("
+            "stage_handlers=..., max_signals=...). "
+            f"Original error: {exc}"
+        ) from exc
+
+    return scanner
+
+
+# =========================================================
+# MAIN APPLICATION
+# =========================================================
+
+class V4Application:
+
+    def __init__(self):
+
+        self.config = load_runtime_config()
+        self.engines = EngineContainer()
+
+    def initialize(self):
+
+        logger.info("%s starting.", SYSTEM_NAME)
+        logger.info("Version: %s", VERSION)
+
+        self.engines.initialize()
+
+        handlers = PipelineHandlers(
+            self.engines,
+            self.config,
+        )
+
+        self.engines.scanner = create_scanner(handlers)
+
+        logger.info(
+            "Scanner initialized. Maximum signals: %s",
+            self.config.max_signals,
+        )
+
+    def run(self):
+
+        if self.engines.scanner is None:
+            raise StartupError(
+                "Scanner has not been initialized."
+            )
+
+        run_method = resolve_method(
+            self.engines.scanner,
+            ("run", "execute", "scan"),
+            "Scanner",
+        )
+
+        result = run_method()
+
+        if result is None:
+            logger.warning(
+                "Scanner completed without a result object."
+            )
+            return None
+
+        signals = as_list(
+            get_value(
+                result,
+                "ranked_signals",
+                "signals",
+                default=[],
+            )
+        )
+
+        logger.info(
+            "Scanner run completed. Signals: %d",
+            len(signals),
+        )
+
+        return result
+
+    def close(self):
+
+        market_data = self.engines.market_data
+
+        if market_data is not None:
+            close_method = getattr(
+                market_data, "close", None
+            )
+
+            if callable(close_method):
+                try:
+                    close_method()
+                except Exception:
+                    logger.exception(
+                        "Market data shutdown error."
+                    )
+
+
+def main():
+
+    app = V4Application()
+
+    try:
+        app.initialize()
+        app.run()
+
+    except Exception as exc:
+
         logger.error(
-            "APPLICATION STARTUP BLOCKED: %s",
+            "V4 execution stopped safely: %s",
             exc,
         )
 
-        return 1
-
-    except Exception:
-        logger.exception(
-            "Unexpected application startup failure."
+        logger.debug(
+            traceback.format_exc()
         )
 
         return 1
 
+    finally:
+        app.close()
 
-def main() -> int:
-    return run_preflight()
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
