@@ -2,365 +2,278 @@
 """
 File: telegram_bot.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.0
+Version: 4.0.1
 Python: 3.11+
 
 Purpose:
-Reliable Telegram notification service.
+- Send Binance Spot BUY signals to Telegram.
+- Format signal details in Bengali.
+- Support plain messages and reports.
+- Split long messages safely.
+- Never execute trades or place orders.
 
-Features:
-- Telegram Bot API integration.
-- Signal and report delivery.
-- Long-message splitting.
-- Retry handling for temporary API failures.
-- Environment-variable based credentials.
-- No credential leakage in logs.
-- Spot-only notification wording.
-
-This module does not generate or execute trades.
+Security:
+- Telegram credentials come from environment/config.py.
+- No credentials are printed in logs.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Optional
+import html
+import json
 import logging
-import os
 import time
 
-import requests
+from typing import Any, Optional
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import config
 
 
-@dataclass
-class TelegramResult:
-    success: bool
-    message: str
-    message_id: Optional[int] = None
-    error: Optional[str] = None
-    chunks_sent: int = 0
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "success": self.success,
-            "message": self.message,
-            "message_id": self.message_id,
-            "error": self.error,
-            "chunks_sent": self.chunks_sent,
-        }
+logger = logging.getLogger("spot_scanner_v4.telegram")
 
 
-class TelegramError(Exception):
-    """Telegram API communication error."""
+# =========================================================
+# HELPERS
+# =========================================================
 
+def value_of(
+    obj: Any,
+    *names: str,
+    default: Any = None,
+) -> Any:
+    if obj is None:
+        return default
+
+    for name in names:
+        if isinstance(obj, dict):
+            value = obj.get(name)
+        else:
+            value = getattr(obj, name, None)
+
+        if value is not None:
+            return value
+
+    return default
+
+
+def safe_text(value: Any, default: str = "তথ্য নেই") -> str:
+    if value is None:
+        return default
+
+    text = str(value).strip()
+
+    if not text:
+        return default
+
+    return html.escape(text, quote=True)
+
+
+def number_text(
+    value: Any,
+    decimals: int = 8,
+    suffix: str = "",
+) -> str:
+    if value is None:
+        return "তথ্য নেই"
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return safe_text(value)
+
+    if number != number or number in (float("inf"), float("-inf")):
+        return "তথ্য নেই"
+
+    return f"{number:,.{decimals}f}{suffix}"
+
+
+def get_symbol(signal: Any) -> str:
+    return str(
+        value_of(signal, "symbol", default="")
+        or ""
+    ).upper()
+
+
+def is_valid_spot_symbol(symbol: str) -> bool:
+    symbol = str(symbol or "").upper()
+
+    if not symbol.endswith("USDT") or len(symbol) <= 4:
+        return False
+
+    blocked = (
+        "UPUSDT",
+        "DOWNUSDT",
+        "BULLUSDT",
+        "BEARUSDT",
+    )
+
+    return not symbol.endswith(blocked)
+
+
+# =========================================================
+# TELEGRAM BOT
+# =========================================================
 
 class TelegramBot:
-    """
-    Telegram notification client.
-
-    Environment variables:
-        TELEGRAM_BOT_TOKEN
-        TELEGRAM_CHAT_ID
-
-    Optional:
-        TELEGRAM_ENABLED
-        TELEGRAM_TIMEOUT
-        TELEGRAM_MAX_RETRIES
-
-    No Binance API credentials are required.
-    """
-
-    VERSION = "4.0.0"
-
-    API_BASE = "https://api.telegram.org"
-
-    MAX_MESSAGE_LENGTH = 4000
-
-    DEFAULT_TIMEOUT = 15
-    DEFAULT_MAX_RETRIES = 3
 
     def __init__(
         self,
         token: Optional[str] = None,
         chat_id: Optional[str] = None,
-        *,
         enabled: Optional[bool] = None,
-        timeout: int = DEFAULT_TIMEOUT,
-        max_retries: int = DEFAULT_MAX_RETRIES,
-        logger: Optional[logging.Logger] = None,
-        session: Optional[requests.Session] = None,
-    ) -> None:
-
+        timeout: Optional[float] = None,
+    ):
         self.token = (
-            token or os.getenv("TELEGRAM_BOT_TOKEN", "")
-        ).strip()
+            token if token is not None
+            else config.TELEGRAM_BOT_TOKEN
+        )
 
         self.chat_id = (
-            chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
-        ).strip()
-
-        if enabled is None:
-            enabled = (
-                os.getenv(
-                    "TELEGRAM_ENABLED",
-                    "true",
-                ).strip().lower()
-                in ("true", "1", "yes", "on")
-            )
-
-        self.enabled = bool(enabled)
-
-        self.timeout = max(3, int(timeout))
-
-        self.max_retries = max(
-            0,
-            min(5, int(max_retries)),
+            chat_id if chat_id is not None
+            else config.TELEGRAM_CHAT_ID
         )
 
-        self.logger = logger or logging.getLogger(
-            "binance_spot_v4.telegram"
+        self.enabled = (
+            enabled if enabled is not None
+            else config.TELEGRAM_ENABLED
         )
 
-        self.session = session or requests.Session()
+        self.timeout = float(
+            timeout if timeout is not None
+            else config.TELEGRAM_TIMEOUT_SECONDS
+        )
 
-        self._last_message_id: Optional[int] = None
+        self.base_url = (
+            f"https://api.telegram.org/bot{self.token}"
+            if self.token
+            else ""
+        )
 
-        if self.enabled and not self.is_configured():
-            self.logger.warning(
-                "Telegram notifications enabled but credentials are missing."
-            )
+        self.max_message_length = int(
+            config.TELEGRAM_MAX_MESSAGE_LENGTH
+        )
 
-    # --------------------------------------------------
-    # Configuration
-    # --------------------------------------------------
+        if self.timeout <= 0:
+            raise ValueError("Telegram timeout must be positive.")
 
+    # -----------------------------------------------------
+    # Configuration status
+    # -----------------------------------------------------
+
+    @property
     def is_configured(self) -> bool:
-
         return bool(
-            self.token
+            self.enabled
+            and self.token
             and self.chat_id
         )
 
-    def is_enabled(self) -> bool:
-
-        return self.enabled and self.is_configured()
-
-    def health_check(self) -> dict[str, Any]:
-
+    def status(self) -> dict:
         return {
-            "version": self.VERSION,
-            "enabled": self.enabled,
-            "configured": self.is_configured(),
-            "ready": self.is_enabled(),
-            "credentials_exposed": False,
+            "enabled": bool(self.enabled),
+            "configured": self.is_configured,
+            "chat_id_configured": bool(self.chat_id),
+            "token_configured": bool(self.token),
         }
 
-    # --------------------------------------------------
-    # API communication
-    # --------------------------------------------------
+    # -----------------------------------------------------
+    # HTTP request
+    # -----------------------------------------------------
 
-    def _api_url(self, method: str) -> str:
-
-        if not self.token:
-            raise TelegramError(
-                "Telegram bot token is not configured."
+    def _post(self, method: str, payload: dict) -> dict:
+        if not self.is_configured:
+            raise RuntimeError(
+                "Telegram is not configured or is disabled."
             )
 
-        return (
-            f"{self.API_BASE}/bot{self.token}/{method}"
+        url = f"{self.base_url}/{method}"
+
+        body = json.dumps(
+            payload,
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        request = Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "Binance-Spot-Scanner-V4",
+            },
+            method="POST",
         )
 
-    def _request(
-        self,
-        method: str,
-        payload: Optional[dict[str, Any]] = None,
-    ) -> dict[str, Any]:
+        try:
+            with urlopen(
+                request,
+                timeout=self.timeout,
+            ) as response:
+                raw = response.read().decode("utf-8")
+                result = json.loads(raw)
 
-        url = self._api_url(method)
+        except HTTPError as exc:
+            # Do not log the URL: it contains the bot token.
+            raise RuntimeError(
+                f"Telegram HTTP error: {exc.code}"
+            ) from exc
 
-        last_error = "Unknown Telegram error."
+        except URLError as exc:
+            raise RuntimeError(
+                f"Telegram network error: {exc.reason}"
+            ) from exc
 
-        for attempt in range(self.max_retries + 1):
+        except TimeoutError as exc:
+            raise RuntimeError(
+                "Telegram request timed out."
+            ) from exc
 
-            try:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise RuntimeError(
+                "Telegram returned an invalid response."
+            ) from exc
 
-                response = self.session.post(
-                    url,
-                    json=payload or {},
-                    timeout=self.timeout,
-                )
-
-                try:
-                    data = response.json()
-                except ValueError:
-                    data = {}
-
-                if response.status_code == 200:
-
-                    if data.get("ok") is True:
-                        return data
-
-                    description = str(
-                        data.get(
-                            "description",
-                            "Telegram API rejected the request.",
-                        )
-                    )
-
-                    error_code = data.get("error_code")
-
-                    last_error = (
-                        f"Telegram API error {error_code}: "
-                        f"{description}"
-                    )
-
-                    # Retry only temporary server failures.
-                    if (
-                        isinstance(error_code, int)
-                        and error_code >= 500
-                        and attempt < self.max_retries
-                    ):
-                        time.sleep(
-                            min(2 ** attempt, 8)
-                        )
-                        continue
-
-                    raise TelegramError(last_error)
-
-                if response.status_code == 429:
-
-                    retry_after = 1
-
-                    parameters = data.get(
-                        "parameters",
-                        {},
-                    )
-
-                    if isinstance(parameters, dict):
-
-                        try:
-                            retry_after = max(
-                                1,
-                                int(
-                                    parameters.get(
-                                        "retry_after",
-                                        1,
-                                    )
-                                ),
-                            )
-                        except (TypeError, ValueError):
-                            retry_after = 1
-
-                    last_error = (
-                        "Telegram rate limit exceeded."
-                    )
-
-                    if attempt < self.max_retries:
-                        time.sleep(
-                            min(retry_after, 30)
-                        )
-                        continue
-
-                    raise TelegramError(last_error)
-
-                if response.status_code >= 500:
-
-                    last_error = (
-                        f"Telegram server error: "
-                        f"HTTP {response.status_code}"
-                    )
-
-                    if attempt < self.max_retries:
-                        time.sleep(
-                            min(2 ** attempt, 8)
-                        )
-                        continue
-
-                    raise TelegramError(last_error)
-
-                # HTTP 400, 401, 403 and other client errors
-                # are not blindly retried.
-                raise TelegramError(
-                    f"Telegram HTTP error: "
-                    f"{response.status_code}"
-                )
-
-            except requests.Timeout:
-
-                last_error = "Telegram request timed out."
-
-            except requests.ConnectionError:
-
-                last_error = (
-                    "Unable to connect to Telegram."
-                )
-
-            except requests.RequestException:
-
-                last_error = (
-                    "Telegram network request failed."
-                )
-
-            if attempt < self.max_retries:
-
-                time.sleep(
-                    min(2 ** attempt, 8)
-                )
-
-        raise TelegramError(last_error)
-
-    # --------------------------------------------------
-    # Message preparation
-    # --------------------------------------------------
-
-    @staticmethod
-    def _split_message(
-        message: str,
-        max_length: int = MAX_MESSAGE_LENGTH,
-    ) -> list[str]:
-
-        if not isinstance(message, str):
-            raise TypeError(
-                "Telegram message must be a string."
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            description = (
+                result.get("description", "Unknown Telegram API error")
+                if isinstance(result, dict)
+                else "Invalid Telegram API response"
             )
 
-        message = message.strip()
+            raise RuntimeError(
+                f"Telegram API rejected the request: {description}"
+            )
+
+        return result
+
+    # -----------------------------------------------------
+    # Message splitting
+    # -----------------------------------------------------
+
+    def _split_message(self, message: str) -> list[str]:
+        message = str(message or "").strip()
 
         if not message:
+            return []
+
+        limit = self.max_message_length
+
+        if limit < 100:
             raise ValueError(
-                "Telegram message cannot be empty."
+                "Telegram message length limit is too small."
             )
 
-        if max_length < 100:
-            raise ValueError(
-                "Message chunk length is too small."
-            )
+        chunks = []
 
-        chunks: list[str] = []
+        while len(message) > limit:
+            split_at = message.rfind("\n", 0, limit)
 
-        while len(message) > max_length:
+            if split_at < limit // 2:
+                split_at = limit
 
-            split_at = message.rfind(
-                "\n",
-                0,
-                max_length,
-            )
-
-            if split_at < max_length // 2:
-
-                split_at = message.rfind(
-                    " ",
-                    0,
-                    max_length,
-                )
-
-            if split_at < max_length // 2:
-                split_at = max_length
-
-            chunk = message[:split_at].strip()
-
-            if chunk:
-                chunks.append(chunk)
-
+            chunks.append(message[:split_at].strip())
             message = message[split_at:].strip()
 
         if message:
@@ -368,204 +281,375 @@ class TelegramBot:
 
         return chunks
 
-    # --------------------------------------------------
-    # Public message methods
-    # --------------------------------------------------
+    # -----------------------------------------------------
+    # Send message
+    # -----------------------------------------------------
 
     def send_message(
         self,
         message: str,
-        *,
+        parse_mode: Optional[str] = None,
         disable_notification: bool = False,
-    ) -> TelegramResult:
+    ) -> bool:
 
         if not self.enabled:
+            logger.info("Telegram delivery disabled.")
+            return False
 
-            return TelegramResult(
-                success=False,
-                message="Telegram notifications are disabled.",
-                error="DISABLED",
+        if not self.is_configured:
+            logger.warning(
+                "Telegram message skipped: credentials are not configured."
             )
+            return False
 
-        if not self.is_configured():
+        chunks = self._split_message(message)
 
-            return TelegramResult(
-                success=False,
-                message="Telegram is not configured.",
-                error="MISSING_CREDENTIALS",
-            )
+        if not chunks:
+            logger.warning("Telegram message skipped: empty content.")
+            return False
+
+        selected_parse_mode = (
+            parse_mode
+            if parse_mode is not None
+            else config.TELEGRAM_PARSE_MODE
+        )
 
         try:
+            for index, chunk in enumerate(chunks):
+                payload = {
+                    "chat_id": self.chat_id,
+                    "text": chunk,
+                    "disable_notification": bool(
+                        disable_notification
+                    ),
+                    "disable_web_page_preview": bool(
+                        config.TELEGRAM_DISABLE_WEB_PAGE_PREVIEW
+                    ),
+                }
 
-            chunks = self._split_message(
-                message,
-                self.MAX_MESSAGE_LENGTH,
+                if selected_parse_mode:
+                    payload["parse_mode"] = selected_parse_mode
+
+                self._post("sendMessage", payload)
+
+                if index < len(chunks) - 1:
+                    time.sleep(0.15)
+
+            logger.info(
+                "Telegram message delivered. Parts: %d",
+                len(chunks),
             )
 
-        except (TypeError, ValueError) as exc:
+            return True
 
-            return TelegramResult(
-                success=False,
-                message="Invalid Telegram message.",
-                error=str(exc),
+        except Exception:
+            logger.exception("Telegram message delivery failed.")
+            return False
+
+    # -----------------------------------------------------
+    # Signal formatter
+    # -----------------------------------------------------
+
+    def format_signal(self, signal: Any) -> str:
+        symbol = get_symbol(signal)
+
+        if not is_valid_spot_symbol(symbol):
+            raise ValueError(
+                "Only Binance Spot USDT symbols can be sent."
             )
 
-        sent = 0
-        last_message_id = None
+        side = str(
+            value_of(signal, "side", "direction", default="BUY")
+        ).upper()
 
-        for index, chunk in enumerate(chunks):
+        if side not in ("BUY", "LONG"):
+            raise ValueError(
+                "Only BUY signals are allowed."
+            )
 
-            payload = {
-                "chat_id": self.chat_id,
-                "text": chunk,
-                "disable_notification": bool(
-                    disable_notification
-                ),
-                "disable_web_page_preview": True,
-            }
+        classification = str(
+            value_of(
+                signal,
+                "classification",
+                "signal_type",
+                default="",
+            )
+        ).upper()
 
-            try:
+        if classification not in (
+            "STRONG BUY",
+            "EXCELLENT BUY",
+        ):
+            raise ValueError(
+                "Unsupported signal classification."
+            )
 
-                response = self._request(
-                    "sendMessage",
-                    payload,
-                )
-
-                result = response.get(
-                    "result",
-                    {},
-                )
-
-                message_id = result.get("message_id")
-
-                if isinstance(message_id, int):
-                    last_message_id = message_id
-                    self._last_message_id = message_id
-
-                sent += 1
-
-            except TelegramError as exc:
-
-                # Do not claim the entire message was delivered
-                # if only some chunks were sent.
-                self.logger.error(
-                    "Telegram delivery failed at chunk %s/%s: %s",
-                    index + 1,
-                    len(chunks),
-                    str(exc),
-                )
-
-                return TelegramResult(
-                    success=False,
-                    message="Telegram message delivery incomplete.",
-                    message_id=last_message_id,
-                    error=str(exc),
-                    chunks_sent=sent,
-                )
-
-        self.logger.info(
-            "Telegram message delivered. Chunks: %s",
-            sent,
+        entry = value_of(
+            signal,
+            "entry",
+            "entry_price",
+            default=None,
         )
 
-        return TelegramResult(
-            success=True,
-            message="Telegram message delivered.",
-            message_id=last_message_id,
-            chunks_sent=sent,
+        stop_loss = value_of(
+            signal,
+            "stop_loss",
+            "stop_loss_price",
+            "sl",
+            default=None,
         )
 
-    def send_signal(
-        self,
-        message: str,
-    ) -> TelegramResult:
-        """
-        Send a Spot BUY signal notification.
+        targets = value_of(
+            signal,
+            "targets",
+            default=None,
+        )
 
-        The supplied message should already be formatted
-        by message_formatter.py.
-        """
+        t1 = value_of(
+            signal,
+            "target_1",
+            "t1",
+            default=None,
+        )
 
-        if not isinstance(message, str):
-            return TelegramResult(
-                success=False,
-                message="Invalid signal message.",
-                error="MESSAGE_MUST_BE_STRING",
-            )
+        t2 = value_of(
+            signal,
+            "target_2",
+            "t2",
+            default=None,
+        )
+
+        t3 = value_of(
+            signal,
+            "target_3",
+            "t3",
+            default=None,
+        )
+
+        if isinstance(targets, (list, tuple)):
+            if len(targets) > 0 and t1 is None:
+                t1 = targets[0]
+            if len(targets) > 1 and t2 is None:
+                t2 = targets[1]
+            if len(targets) > 2 and t3 is None:
+                t3 = targets[2]
+
+        score = value_of(
+            signal,
+            "score",
+            "total_score",
+            default=None,
+        )
+
+        timeframe = value_of(
+            signal,
+            "timeframe",
+            "trade_timeframe",
+            default=None,
+        )
+
+        risk_percent = value_of(
+            signal,
+            "actual_risk_percent",
+            "risk_percent",
+            default=None,
+        )
+
+        quantity = value_of(
+            signal,
+            "quantity",
+            "position_quantity",
+            default=None,
+        )
+
+        capital = value_of(
+            signal,
+            "position_usdt",
+            "allocation_usdt",
+            "investment_usdt",
+            default=None,
+        )
+
+        net_rr = value_of(
+            signal,
+            "net_rr_t2",
+            "net_rr",
+            default=None,
+        )
+
+        profit_t1 = value_of(
+            signal,
+            "estimated_net_profit_t1_usdt",
+            default=None,
+        )
+
+        profit_t2 = value_of(
+            signal,
+            "estimated_net_profit_t2_usdt",
+            default=None,
+        )
+
+        profit_t3 = value_of(
+            signal,
+            "estimated_net_profit_t3_usdt",
+            default=None,
+        )
+
+        reasons = value_of(
+            signal,
+            "reasons",
+            "confirmation_reasons",
+            default=[],
+        )
+
+        if not isinstance(reasons, (list, tuple)):
+            reasons = [reasons] if reasons else []
+
+        lines = [
+            "🟢 <b>BINANCE SPOT BUY SIGNAL</b>",
+            "",
+            f"কয়েন: <b>{safe_text(symbol)}</b>",
+            f"সিগন্যাল: <b>{safe_text(classification)}</b>",
+            f"Side: <b>{side}</b>",
+            f"Timeframe: <b>{safe_text(timeframe)}</b>",
+            f"Score: <b>{number_text(score, 2)}</b>",
+            "",
+            "<b>Entry ও Risk Management</b>",
+            f"Entry: <code>{number_text(entry)}</code>",
+            f"Stop Loss: <code>{number_text(stop_loss)}</code>",
+            f"Risk: <b>{number_text(risk_percent, 3, '%')}</b>",
+            f"Quantity: <code>{number_text(quantity)}</code>",
+            f"Position Size: <b>{number_text(capital, 2, ' USDT')}</b>",
+            f"T2 Net R:R: <b>{number_text(net_rr, 2)}</b>",
+            "",
+            "<b>Target Price</b>",
+            f"T1: <code>{number_text(t1)}</code>",
+            f"T2: <code>{number_text(t2)}</code>",
+            f"T3: <code>{number_text(t3)}</code>",
+            "",
+            "<b>সম্ভাব্য Net Profit</b>",
+            f"T1: <b>{number_text(profit_t1, 4, ' USDT')}</b>",
+            f"T2: <b>{number_text(profit_t2, 4, ' USDT')}</b>",
+            f"T3: <b>{number_text(profit_t3, 4, ' USDT')}</b>",
+        ]
+
+        if reasons:
+            lines.extend([
+                "",
+                "<b>Confirmation</b>",
+            ])
+
+            for reason in reasons[:5]:
+                lines.append(f"• {safe_text(reason)}")
+
+        lines.extend([
+            "",
+            "বাজার: Binance Spot",
+            "Trade Type: BUY only",
+            "অর্ডার স্বয়ংক্রিয়ভাবে execute হয় না।",
+            "<i>এটি একটি scanner signal; লাভ নিশ্চিত নয়।</i>",
+        ])
+
+        return "\n".join(lines)
+
+    # -----------------------------------------------------
+    # Send one signal
+    # -----------------------------------------------------
+
+    def send_signal(self, signal: Any) -> bool:
+        try:
+            message = self.format_signal(signal)
+        except Exception:
+            logger.exception("Signal formatting rejected.")
+            return False
 
         return self.send_message(message)
 
-    def send_report(
-        self,
-        message: str,
-    ) -> TelegramResult:
-        """Send analytics or performance report."""
+    # -----------------------------------------------------
+    # Send multiple signals
+    # -----------------------------------------------------
 
-        return self.send_message(
-            message,
-            disable_notification=True,
-        )
+    def send_signals(self, signals: list[Any]) -> int:
+        sent = 0
 
-    def send_alert(
-        self,
-        message: str,
-    ) -> TelegramResult:
-        """Send important operational alert."""
+        for signal in signals:
+            if self.send_signal(signal):
+                sent += 1
 
-        return self.send_message(
-            message,
-            disable_notification=False,
-        )
+        return sent
 
-    # --------------------------------------------------
-    # Telegram bot information
-    # --------------------------------------------------
+    # -----------------------------------------------------
+    # Report / alert aliases
+    # -----------------------------------------------------
 
-    def get_me(self) -> dict[str, Any]:
+    def send_report(self, report: str) -> bool:
+        return self.send_message(report)
 
-        if not self.is_configured():
-            raise TelegramError(
-                "Telegram is not configured."
+    def send_alert(self, message: str) -> bool:
+        return self.send_message(message)
+
+    # -----------------------------------------------------
+    # Telegram connectivity check
+    # -----------------------------------------------------
+
+    def test_connection(self) -> bool:
+        if not self.is_configured:
+            logger.warning(
+                "Telegram connection test skipped: not configured."
             )
-
-        response = self._request(
-            "getMe",
-            {},
-        )
-
-        result = response.get("result", {})
-
-        # Do not return the bot token.
-        return {
-            "id": result.get("id"),
-            "is_bot": result.get("is_bot"),
-            "first_name": result.get("first_name"),
-            "username": result.get("username"),
-        }
-
-    # --------------------------------------------------
-    # Resource cleanup
-    # --------------------------------------------------
-
-    def close(self) -> None:
+            return False
 
         try:
-            self.session.close()
-        except Exception:
-            self.logger.warning(
-                "Unable to close Telegram session."
+            result = self._post("getMe", {})
+            bot = result.get("result", {})
+
+            username = bot.get("username", "unknown")
+
+            logger.info(
+                "Telegram connection successful. Bot username: @%s",
+                username,
             )
 
-    def __enter__(self):
+            return True
 
-        return self
+        except Exception:
+            logger.exception(
+                "Telegram connection test failed."
+            )
+            return False
 
-    def __exit__(
-        self,
-        exc_type,
-        exc_value,
-        traceback_object,
-    ):
 
-        self.close()
-        return False
+# =========================================================
+# MODULE-LEVEL COMPATIBILITY HELPERS
+# =========================================================
+
+_default_bot: Optional[TelegramBot] = None
+
+
+def get_bot() -> TelegramBot:
+    global _default_bot
+
+    if _default_bot is None:
+        _default_bot = TelegramBot()
+
+    return _default_bot
+
+
+def send_message(message: str) -> bool:
+    return get_bot().send_message(message)
+
+
+def send_signal(signal: Any) -> bool:
+    return get_bot().send_signal(signal)
+
+
+def send_signals(signals: list[Any]) -> int:
+    return get_bot().send_signals(signals)
+
+
+def send_report(report: str) -> bool:
+    return get_bot().send_report(report)
+
+
+def test_connection() -> bool:
+    return get_bot().test_connection()
