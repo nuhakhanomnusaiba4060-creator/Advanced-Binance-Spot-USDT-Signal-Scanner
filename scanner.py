@@ -392,10 +392,10 @@ class Scanner:
 
             if normalized_type not in self.APPROVED_SIGNAL_TYPES:
 
-                warnings.append(
-                    "A signal with missing or unapproved "
-                    "signal classification was excluded."
-                )
+               warnings.append(
+    "A signal with missing or unapproved "
+    "signal_type/classification was excluded.
+    ) 
 
                 continue
 
