@@ -2,740 +2,557 @@
 """
 File: risk_manager.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.1
-Formula Version: 4.0.1
+Version: 4.0.2
 Python: 3.11+
 
 Purpose:
-- Calculate risk-controlled Spot BUY position sizes.
-- Enforce maximum capital risk.
-- Include trading fees and slippage.
-- Calculate estimated net PNL for T1/T2/T3.
-- Validate net reward/risk.
-- Provide a stable RiskResult interface.
+- Spot BUY-only position sizing.
+- Maximum 1% capital risk per signal.
+- Include entry/exit fees and slippage.
+- Calculate T1/T2/T3 net R:R and estimated net profit.
+- Enforce allocation, minimum quantity and minimum notional limits.
+- Never execute orders.
 
 Dependencies:
 - Python standard library only.
-
-Important:
-- Spot BUY only.
-- No Futures, Margin, Short or order execution.
-- This module calculates estimates, not guaranteed results.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
-from math import floor, isfinite
-from typing import Any, Dict, Optional, Tuple
+from decimal import Decimal, ROUND_DOWN
+from typing import Any, Optional
 
 
-# ============================================================
-# RESULT MODEL
-# ============================================================
+VERSION = "4.0.2"
 
-@dataclass(frozen=True)
+
+@dataclass
 class RiskResult:
     symbol: str
     valid: bool
     approved: bool
-    status: str
+    reason: str
 
-    capital_usdt: float
-    risk_budget_usdt: float
-    maximum_risk_percent: float
+    entry_price: float = 0.0
+    stop_loss: float = 0.0
+    target_1: float = 0.0
+    target_2: float = 0.0
+    target_3: float = 0.0
 
-    entry_price: float
-    stop_loss: float
+    position_quantity: float = 0.0
+    position_value_usdt: float = 0.0
+    estimated_entry_cost_usdt: float = 0.0
 
-    position_quantity: float
-    position_value_usdt: float
-    estimated_entry_cost_usdt: float
+    actual_risk_usdt: float = 0.0
+    actual_risk_percent: float = 0.0
 
-    estimated_entry_fee_usdt: float
-    estimated_exit_fee_usdt: float
+    estimated_stop_exit_fee_usdt: float = 0.0
+    estimated_exit_fee_usdt: float = 0.0
 
-    estimated_entry_slippage_usdt: float
-    estimated_stop_slippage_usdt: float
+    estimated_exit_fee_t1_usdt: float = 0.0
+    estimated_exit_fee_t2_usdt: float = 0.0
+    estimated_exit_fee_t3_usdt: float = 0.0
 
-    estimated_max_loss_usdt: float
-    actual_risk_percent: float
+    estimated_net_profit_t1_usdt: float = 0.0
+    estimated_net_profit_t2_usdt: float = 0.0
+    estimated_net_profit_t3_usdt: float = 0.0
 
-    target_1: float
-    target_2: float
-    target_3: float
+    gross_rr_t1: float = 0.0
+    gross_rr_t2: float = 0.0
+    gross_rr_t3: float = 0.0
 
-    net_profit_t1_usdt: float
-    net_profit_t2_usdt: float
-    net_profit_t3_usdt: float
+    net_rr_t1: float = 0.0
+    net_rr_t2: float = 0.0
+    net_rr_t3: float = 0.0
 
-    net_rr_t1: float
-    net_rr_t2: float
-    net_rr_t3: float
+    capital_usdt: float = 0.0
+    risk_limit_percent: float = 0.0
+    allocation_percent: float = 0.0
 
-    capital_utilization_percent: float
+    entry_fee_rate: float = 0.0
+    exit_fee_rate: float = 0.0
+    slippage_rate: float = 0.0
 
-    warnings: Tuple[str, ...]
-    rejection_reasons: Tuple[str, ...]
-
-    def to_dict(self) -> Dict[str, Any]:
-        result = asdict(self)
-        result["warnings"] = list(self.warnings)
-        result["rejection_reasons"] = list(
-            self.rejection_reasons
-        )
-        return result
+    def to_dict(self) -> dict:
+        return asdict(self)
 
     @property
-    def net_rr(self) -> float:
-        """Compatibility alias: T2 net reward/risk."""
-        return self.net_rr_t2
+    def estimated_exit_fee_t1(self) -> float:
+        return self.estimated_exit_fee_t1_usdt
 
     @property
-    def quantity(self) -> float:
-        """Compatibility alias."""
-        return self.position_quantity
+    def estimated_exit_fee_t2(self) -> float:
+        return self.estimated_exit_fee_t2_usdt
 
     @property
-    def estimated_exit_fee_t1_usdt(self) -> float:
-        return self._estimated_exit_fee(self.target_1)
+    def estimated_exit_fee_t3(self) -> float:
+        return self.estimated_exit_fee_t3_usdt
 
-    def _estimated_exit_fee(self, target: float) -> float:
-        if target <= 0:
-            return 0.0
-        return (
-            self.position_quantity
-            * target
-            * 0.0
-        )
-
-
-# ============================================================
-# RISK MANAGER
-# ============================================================
 
 class RiskManager:
-    VERSION = "4.0.1"
+    """
+    Balanced Spot risk manager.
 
-    # Capital risk limit.
+    Important:
+    - Maximum risk is based on total capital.
+    - Position size is limited by both risk and allocation.
+    - Fees and slippage are included in risk calculations.
+    - This module does not place or execute orders.
+    """
+
+    VERSION = VERSION
+
     MAX_RISK_PERCENT = 1.0
+    DEFAULT_RISK_PERCENT = 1.0
 
-    # Estimated Binance Spot fee assumptions.
-    ENTRY_FEE_PERCENT = 0.10
-    EXIT_FEE_PERCENT = 0.10
-
-    # Estimated adverse execution assumptions.
-    ENTRY_SLIPPAGE_PERCENT = 0.05
-    EXIT_SLIPPAGE_PERCENT = 0.05
-
-    # Position sizing.
     MAX_ALLOCATION_PERCENT = 100.0
-    MIN_NOTIONAL_USDT = 5.0
+    DEFAULT_ALLOCATION_PERCENT = 50.0
 
-    # Minimum acceptable net reward/risk at T2.
-    MIN_NET_RR = 1.50
+    DEFAULT_FEE_RATE = 0.001
+    DEFAULT_SLIPPAGE_RATE = 0.001
 
-    QUANTITY_PRECISION = 8
-    PRICE_PRECISION = 12
+    DEFAULT_MINIMUM_NET_RR = 1.5
+    DEFAULT_MIN_NOTIONAL_USDT = 5.0
 
-    # --------------------------------------------------------
-    # PUBLIC API
-    # --------------------------------------------------------
+    EPSILON = 1e-12
 
-    def analyze(
+    def __init__(
         self,
-        signal: Any,
-        capital_usdt: float,
-        minimum_net_rr: Optional[float] = None,
+        fee_rate: float = DEFAULT_FEE_RATE,
+        slippage_rate: float = DEFAULT_SLIPPAGE_RATE,
+        minimum_net_rr: float = DEFAULT_MINIMUM_NET_RR,
+        max_risk_percent: float = MAX_RISK_PERCENT,
+        max_allocation_percent: float = MAX_ALLOCATION_PERCENT,
+        min_notional_usdt: float = DEFAULT_MIN_NOTIONAL_USDT,
+    ):
+        self.fee_rate = self._positive_or_zero(
+            fee_rate, "fee_rate"
+        )
+        self.slippage_rate = self._positive_or_zero(
+            slippage_rate, "slippage_rate"
+        )
+        self.minimum_net_rr = self._positive(
+            minimum_net_rr, "minimum_net_rr"
+        )
+
+        self.max_risk_percent = self._positive(
+            max_risk_percent, "max_risk_percent"
+        )
+        self.max_allocation_percent = self._positive(
+            max_allocation_percent, "max_allocation_percent"
+        )
+        self.min_notional_usdt = self._positive(
+            min_notional_usdt, "min_notional_usdt"
+        )
+
+        if self.max_risk_percent > self.MAX_RISK_PERCENT:
+            raise ValueError("Maximum risk cannot exceed 1%.")
+
+        if self.max_allocation_percent > self.MAX_ALLOCATION_PERCENT:
+            raise ValueError("Maximum allocation cannot exceed 100%.")
+
+    # ---------------------------------------------------------
+    # Public API
+    # ---------------------------------------------------------
+
+    def calculate(
+        self,
+        candidate: Any = None,
+        entry_plan: Any = None,
+        capital_usdt: float = 0.0,
+        risk_percent: Optional[float] = None,
+        allocation_percent: Optional[float] = None,
+        fee_rate: Optional[float] = None,
+        slippage_rate: Optional[float] = None,
+        step_size: Optional[float] = None,
+        min_quantity: Optional[float] = None,
+        min_notional: Optional[float] = None,
     ) -> RiskResult:
 
-        warnings = []
-        rejections = []
+        plan = entry_plan if entry_plan is not None else candidate
 
-        capital = self._number(capital_usdt)
-
-        if capital <= 0:
-            return self._rejected(
-                signal,
-                capital,
-                "Capital USDT সঠিক নয়"
-            )
-
-        symbol = str(
-            self._get(signal, "symbol", "")
-        ).upper().strip()
-
-        if not symbol.endswith("USDT"):
-            return self._rejected(
-                signal,
-                capital,
-                "শুধু Spot USDT Pair অনুমোদিত"
-            )
-
-        entry = self._number(
-            self._get(signal, "entry_price", 0)
+        symbol = self._get(
+            plan, "symbol",
+            default=self._get(candidate, "symbol", default="UNKNOWN")
         )
 
-        stop = self._number(
-            self._get(signal, "stop_loss", 0)
-        )
-
-        target_1 = self._number(
-            self._get(signal, "target_1", 0)
-        )
-
-        target_2 = self._number(
-            self._get(signal, "target_2", 0)
-        )
-
-        target_3 = self._number(
-            self._get(signal, "target_3", 0)
-        )
-
-        if not self._get(signal, "valid", False):
-            return self._rejected(
-                signal,
-                capital,
-                "Entry Plan Valid নয়"
-            )
-
-        if entry <= 0 or stop <= 0:
-            return self._rejected(
-                signal,
-                capital,
-                "Entry অথবা Stop Loss Price সঠিক নয়"
-            )
-
-        if stop >= entry:
-            return self._rejected(
-                signal,
-                capital,
-                "Spot BUY-এর জন্য Stop Loss Entry-এর নিচে হতে হবে"
-            )
-
-        if target_2 <= entry:
-            return self._rejected(
-                signal,
-                capital,
-                "T2 Entry Price-এর উপরে হতে হবে"
-            )
-
-        if target_1 > 0 and target_1 <= entry:
-            return self._rejected(
-                signal,
-                capital,
-                "T1 সঠিক নয়"
-            )
-
-        if target_3 > 0 and target_3 <= target_2:
-            return self._rejected(
-                signal,
-                capital,
-                "T3 অবশ্যই T2-এর উপরে হতে হবে"
-            )
-
-        if target_1 > 0 and target_2 <= target_1:
-            return self._rejected(
-                signal,
-                capital,
-                "T2 অবশ্যই T1-এর উপরে হতে হবে"
-            )
-
-        # ----------------------------------------------------
-        # CONFIGURATION VALUES
-        # ----------------------------------------------------
-
-        max_risk = self.MAX_RISK_PERCENT
-
-        if not 0 < max_risk <= 1.0:
-            return self._rejected(
-                signal,
-                capital,
-                "Risk Limit অবশ্যই 1% বা তার কম হতে হবে"
-            )
-
-        entry_fee_rate = self.ENTRY_FEE_PERCENT / 100.0
-        exit_fee_rate = self.EXIT_FEE_PERCENT / 100.0
-
-        entry_slippage_rate = (
-            self.ENTRY_SLIPPAGE_PERCENT / 100.0
-        )
-
-        exit_slippage_rate = (
-            self.EXIT_SLIPPAGE_PERCENT / 100.0
-        )
-
-        allocation_rate = (
-            self.MAX_ALLOCATION_PERCENT / 100.0
-        )
-
-        if allocation_rate <= 0 or allocation_rate > 1:
-            return self._rejected(
-                signal,
-                capital,
-                "Capital Allocation Limit সঠিক নয়"
-            )
-
-        required_rr = (
-            self.MIN_NET_RR
-            if minimum_net_rr is None
-            else self._number(minimum_net_rr)
-        )
-
-        if required_rr <= 0:
-            return self._rejected(
-                signal,
-                capital,
-                "Minimum Net R:R সঠিক নয়"
-            )
-
-        # ----------------------------------------------------
-        # MAXIMUM RISK BUDGET
-        # ----------------------------------------------------
-
-        risk_budget = capital * (
-            max_risk / 100.0
-        )
-
-        max_position_value = (
-            capital * allocation_rate
-        )
-
-        # ----------------------------------------------------
-        # EXECUTION PRICE ESTIMATES
-        # ----------------------------------------------------
-
-        estimated_buy_price = entry * (
-            1.0 + entry_slippage_rate
-        )
-
-        estimated_stop_sell_price = stop * (
-            1.0 - exit_slippage_rate
-        )
-
-        if estimated_stop_sell_price <= 0:
-            return self._rejected(
-                signal,
-                capital,
-                "Estimated Stop Execution Price সঠিক নয়"
-            )
-
-        # Loss per unit includes:
-        # - Entry slippage
-        # - Price movement to stop
-        # - Exit slippage
-        # - Entry fee
-        # - Exit fee
-
-        entry_cost_per_unit = (
-            estimated_buy_price
-            * (1.0 + entry_fee_rate)
-        )
-
-        stop_proceeds_per_unit = (
-            estimated_stop_sell_price
-            * (1.0 - exit_fee_rate)
-        )
-
-        loss_per_unit = (
-            entry_cost_per_unit
-            - stop_proceeds_per_unit
-        )
-
-        if loss_per_unit <= 0:
-            return self._rejected(
-                signal,
-                capital,
-                "Estimated Stop Loss হিসাব সঠিক নয়"
-            )
-
-        # ----------------------------------------------------
-        # POSITION QUANTITY
-        # ----------------------------------------------------
-
-        risk_based_quantity = (
-            risk_budget / loss_per_unit
-        )
-
-        allocation_based_quantity = (
-            max_position_value / entry_cost_per_unit
-        )
-
-        quantity = min(
-            risk_based_quantity,
-            allocation_based_quantity
-        )
-
-        quantity = self._round_down_quantity(
-            quantity,
-            self.QUANTITY_PRECISION
-        )
-
-        if quantity <= 0:
-            return self._rejected(
-                signal,
-                capital,
-                "Position Quantity শূন্য"
-            )
-
-        # ----------------------------------------------------
-        # POSITION COST
-        # ----------------------------------------------------
-
-        position_value = quantity * entry
-
-        entry_fee = (
-            quantity * estimated_buy_price
-            * entry_fee_rate
-        )
-
-        entry_slippage = (
-            quantity * (estimated_buy_price - entry)
-        )
-
-        estimated_entry_cost = (
-            quantity * estimated_buy_price
-            + entry_fee
-        )
-
-        if estimated_entry_cost > capital:
-            return self._rejected(
-                signal,
-                capital,
-                "Position Cost Capital-এর বেশি"
-            )
-
-        if position_value < self.MIN_NOTIONAL_USDT:
-            return self._rejected(
-                signal,
-                capital,
-                "Position Binance Minimum Notional-এর নিচে"
-            )
-
-        # ----------------------------------------------------
-        # STOP LOSS ESTIMATE
-        # ----------------------------------------------------
-
-        stop_value = quantity * estimated_stop_sell_price
-
-        stop_exit_fee = (
-            stop_value * exit_fee_rate
-        )
-
-        stop_slippage = (
-            quantity * (stop - estimated_stop_sell_price)
-        )
-
-        stop_proceeds = (
-            stop_value - stop_exit_fee
-        )
-
-        estimated_max_loss = (
-            estimated_entry_cost - stop_proceeds
-        )
-
-        estimated_max_loss = max(
-            0.0, estimated_max_loss
-        )
-
-        actual_risk_percent = (
-            estimated_max_loss / capital
-        ) * 100.0
-
-        if actual_risk_percent > max_risk + 0.000001:
-            rejections.append(
-                "Estimated Risk 1% সীমা অতিক্রম করেছে"
-            )
-
-        # ----------------------------------------------------
-        # TARGET NET PROFIT
-        # ----------------------------------------------------
-
-        def calculate_target_profit(
-            target_price: float
-        ) -> float:
-
-            if target_price <= 0:
-                return 0.0
-
-            estimated_sell_price = (
-                target_price
-                * (1.0 - exit_slippage_rate)
-            )
-
-            gross_exit_value = (
-                quantity * estimated_sell_price
-            )
-
-            exit_fee = (
-                gross_exit_value * exit_fee_rate
-            )
-
-            net_exit_proceeds = (
-                gross_exit_value - exit_fee
-            )
-
-            return (
-                net_exit_proceeds
-                - estimated_entry_cost
-            )
-
-        net_profit_t1 = calculate_target_profit(
-            target_1
-        )
-
-        net_profit_t2 = calculate_target_profit(
-            target_2
-        )
-
-        net_profit_t3 = calculate_target_profit(
-            target_3
-        )
-
-        # ----------------------------------------------------
-        # NET REWARD / RISK
-        # ----------------------------------------------------
-
-        def calculate_net_rr(
-            net_profit: float
-        ) -> float:
-
-            if estimated_max_loss <= 0:
-                return 0.0
-
-            return net_profit / estimated_max_loss
-
-        net_rr_t1 = calculate_net_rr(
-            net_profit_t1
-        )
-
-        net_rr_t2 = calculate_net_rr(
-            net_profit_t2
-        )
-
-        net_rr_t3 = calculate_net_rr(
-            net_profit_t3
-        )
-
-        if net_profit_t2 <= 0:
-            rejections.append(
-                "T2-তে আনুমানিক Net Profit ধনাত্মক নয়"
-            )
-
-        if net_rr_t2 < required_rr:
-            rejections.append(
-                f"T2 Net R:R {net_rr_t2:.2f}; "
-                f"প্রয়োজন {required_rr:.2f}"
-            )
-
-        # ----------------------------------------------------
-        # CAPITAL UTILIZATION
-        # ----------------------------------------------------
-
-        capital_utilization = (
-            estimated_entry_cost / capital
-        ) * 100.0
-
-        if capital_utilization > (
-            self.MAX_ALLOCATION_PERCENT + 0.000001
-        ):
-            rejections.append(
-                "Capital Allocation Limit অতিক্রম করেছে"
-            )
-
-        if actual_risk_percent < max_risk * 0.50:
-            warnings.append(
-                "Position Size Capital Risk Limit-এর তুলনায় কম"
-            )
-
-        if net_rr_t1 < 1.0 and target_1 > 0:
-            warnings.append(
-                "T1-এর Net Reward/Risk 1.0-এর নিচে"
-            )
-
-        if not rejections:
-            status = "APPROVED"
-            approved = True
-        else:
-            status = "REJECTED"
-            approved = False
-
-        return RiskResult(
-            symbol=symbol,
-            valid=True,
-            approved=approved,
-            status=status,
-
-            capital_usdt=capital,
-            risk_budget_usdt=risk_budget,
-            maximum_risk_percent=max_risk,
-
-            entry_price=entry,
-            stop_loss=stop,
-
-            position_quantity=quantity,
-            position_value_usdt=position_value,
-            estimated_entry_cost_usdt=estimated_entry_cost,
-
-            estimated_entry_fee_usdt=entry_fee,
-            estimated_exit_fee_usdt=stop_exit_fee,
-
-            estimated_entry_slippage_usdt=entry_slippage,
-            estimated_stop_slippage_usdt=stop_slippage,
-
-            estimated_max_loss_usdt=estimated_max_loss,
-            actual_risk_percent=actual_risk_percent,
-
-            target_1=target_1,
-            target_2=target_2,
-            target_3=target_3,
-
-            net_profit_t1_usdt=net_profit_t1,
-            net_profit_t2_usdt=net_profit_t2,
-            net_profit_t3_usdt=net_profit_t3,
-
-            net_rr_t1=net_rr_t1,
-            net_rr_t2=net_rr_t2,
-            net_rr_t3=net_rr_t3,
-
-            capital_utilization_percent=capital_utilization,
-
-            warnings=tuple(warnings),
-            rejection_reasons=tuple(rejections),
-        )
-
-    def evaluate(
-        self,
-        signal: Any,
-        capital_usdt: float,
-        minimum_net_rr: Optional[float] = None,
-    ) -> RiskResult:
-        """Compatibility alias."""
-        return self.analyze(
-            signal=signal,
-            capital_usdt=capital_usdt,
-            minimum_net_rr=minimum_net_rr,
-        )
-
-    # --------------------------------------------------------
-    # REJECTION RESULT
-    # --------------------------------------------------------
-
-    def _rejected(
-        self,
-        signal: Any,
-        capital: float,
-        reason: str,
-    ) -> RiskResult:
-
-        return RiskResult(
-            symbol=str(
-                self._get(signal, "symbol", "")
-            ).upper(),
-
-            valid=False,
-            approved=False,
-            status="REJECTED",
-
-            capital_usdt=capital,
-            risk_budget_usdt=0.0,
-            maximum_risk_percent=self.MAX_RISK_PERCENT,
-
-            entry_price=self._number(
-                self._get(signal, "entry_price", 0)
-            ),
-            stop_loss=self._number(
-                self._get(signal, "stop_loss", 0)
-            ),
-
-            position_quantity=0.0,
-            position_value_usdt=0.0,
-            estimated_entry_cost_usdt=0.0,
-
-            estimated_entry_fee_usdt=0.0,
-            estimated_exit_fee_usdt=0.0,
-
-            estimated_entry_slippage_usdt=0.0,
-            estimated_stop_slippage_usdt=0.0,
-
-            estimated_max_loss_usdt=0.0,
-            actual_risk_percent=0.0,
-
-            target_1=self._number(
-                self._get(signal, "target_1", 0)
-            ),
-            target_2=self._number(
-                self._get(signal, "target_2", 0)
-            ),
-            target_3=self._number(
-                self._get(signal, "target_3", 0)
-            ),
-
-            net_profit_t1_usdt=0.0,
-            net_profit_t2_usdt=0.0,
-            net_profit_t3_usdt=0.0,
-
-            net_rr_t1=0.0,
-            net_rr_t2=0.0,
-            net_rr_t3=0.0,
-
-            capital_utilization_percent=0.0,
-
-            warnings=(),
-            rejection_reasons=(reason,),
-        )
-
-    # --------------------------------------------------------
-    # HELPERS
-    # --------------------------------------------------------
-
-    @staticmethod
-    def _get(
-        source: Any,
-        name: str,
-        default: Any = None,
-    ) -> Any:
-
-        if isinstance(source, dict):
-            return source.get(name, default)
-
-        return getattr(source, name, default)
-
-    @staticmethod
-    def _number(value: Any) -> float:
+        symbol = str(symbol or "UNKNOWN").upper()
 
         try:
-            number = float(value)
+            capital = self._positive(capital_usdt, "capital_usdt")
 
-            if not isfinite(number):
-                return 0.0
+            requested_risk = (
+                self.DEFAULT_RISK_PERCENT
+                if risk_percent is None
+                else self._positive(risk_percent, "risk_percent")
+            )
 
-            return number
+            requested_allocation = (
+                self.DEFAULT_ALLOCATION_PERCENT
+                if allocation_percent is None
+                else self._positive(
+                    allocation_percent, "allocation_percent"
+                )
+            )
 
-        except (TypeError, ValueError, OverflowError):
-            return 0.0
+            fee = (
+                self.fee_rate
+                if fee_rate is None
+                else self._positive_or_zero(fee_rate, "fee_rate")
+            )
+
+            slippage = (
+                self.slippage_rate
+                if slippage_rate is None
+                else self._positive_or_zero(
+                    slippage_rate, "slippage_rate"
+                )
+            )
+
+            minimum_notional = (
+                self.min_notional_usdt
+                if min_notional is None
+                else self._positive(min_notional, "min_notional")
+            )
+
+            if requested_risk > self.MAX_RISK_PERCENT:
+                return self._rejected(
+                    symbol, "Risk limit exceeds 1%."
+                )
+
+            if requested_allocation > self.MAX_ALLOCATION_PERCENT:
+                return self._rejected(
+                    symbol, "Allocation exceeds 100%."
+                )
+
+            entry = self._read_price(
+                plan, ("entry_price", "entry", "planned_entry")
+            )
+            stop = self._read_price(
+                plan, ("stop_loss", "stop_price", "sl")
+            )
+            t1 = self._read_price(
+                plan, ("target_1", "target1", "t1")
+            )
+            t2 = self._read_price(
+                plan, ("target_2", "target2", "t2")
+            )
+            t3 = self._read_price(
+                plan, ("target_3", "target3", "t3"),
+                required=False
+            )
+
+            if entry is None or stop is None or t1 is None or t2 is None:
+                return self._rejected(
+                    symbol,
+                    "Entry, Stop Loss, T1 and T2 are required."
+                )
+
+            if not (0 < stop < entry < t1 <= t2):
+                return self._rejected(
+                    symbol,
+                    "Invalid BUY price structure."
+                )
+
+            if t3 is not None and t3 < t2:
+                return self._rejected(
+                    symbol,
+                    "T3 must be equal to or above T2."
+                )
+
+            # Effective execution prices include slippage.
+            buy_execution = entry * (1.0 + slippage)
+            stop_execution = stop * (1.0 - slippage)
+
+            if stop_execution <= 0:
+                return self._rejected(
+                    symbol, "Invalid stop execution price."
+                )
+
+            # Entry cost per unit includes the entry fee.
+            entry_cost_per_unit = buy_execution * (1.0 + fee)
+
+            # Stop proceeds per unit are net of exit fee.
+            stop_proceeds_per_unit = (
+                stop_execution * (1.0 - fee)
+            )
+
+            loss_per_unit = (
+                entry_cost_per_unit - stop_proceeds_per_unit
+            )
+
+            if loss_per_unit <= self.EPSILON:
+                return self._rejected(
+                    symbol, "Calculated risk per unit is invalid."
+                )
+
+            risk_budget = capital * (requested_risk / 100.0)
+            allocation_budget = (
+                capital * (requested_allocation / 100.0)
+            )
+
+            quantity_by_risk = risk_budget / loss_per_unit
+            quantity_by_allocation = (
+                allocation_budget / entry_cost_per_unit
+            )
+
+            quantity = min(
+                quantity_by_risk,
+                quantity_by_allocation
+            )
+
+            # Apply Binance LOT_SIZE stepSize when supplied.
+            if step_size is not None:
+                quantity = self._floor_to_step(
+                    quantity, step_size
+                )
+
+            if min_quantity is not None:
+                minimum_quantity = self._positive(
+                    min_quantity, "min_quantity"
+                )
+                if quantity < minimum_quantity:
+                    return self._rejected(
+                        symbol,
+                        "Position quantity is below exchange minimum."
+                    )
+
+            if quantity <= 0:
+                return self._rejected(
+                    symbol, "Calculated quantity is zero."
+                )
+
+            position_value = quantity * entry
+            entry_cost = quantity * entry_cost_per_unit
+
+            if position_value < minimum_notional:
+                return self._rejected(
+                    symbol,
+                    "Position is below minimum notional."
+                )
+
+            # Exit execution prices include adverse slippage.
+            stop_exit = stop * (1.0 - slippage)
+            target_prices = [t1, t2, t3]
+
+            exit_fees = []
+            net_profits = []
+            gross_rrs = []
+            net_rrs = []
+
+            actual_risk = quantity * loss_per_unit
+
+            for target in target_prices:
+                if target is None:
+                    exit_fees.append(0.0)
+                    net_profits.append(0.0)
+                    gross_rrs.append(0.0)
+                    net_rrs.append(0.0)
+                    continue
+
+                target_execution = target * (1.0 - slippage)
+
+                exit_fee = (
+                    quantity * target_execution * fee
+                )
+
+                target_proceeds = (
+                    quantity * target_execution * (1.0 - fee)
+                )
+
+                net_profit = target_proceeds - entry_cost
+
+                gross_profit = (
+                    quantity * (target - entry)
+                )
+
+                gross_risk = (
+                    quantity * (entry - stop)
+                )
+
+                gross_rr = (
+                    gross_profit / gross_risk
+                    if gross_risk > 0 else 0.0
+                )
+
+                net_rr = (
+                    net_profit / actual_risk
+                    if actual_risk > 0 else 0.0
+                )
+
+                exit_fees.append(exit_fee)
+                net_profits.append(net_profit)
+                gross_rrs.append(gross_rr)
+                net_rrs.append(net_rr)
+
+            actual_risk_percent = (
+                actual_risk / capital
+            ) * 100.0
+
+            actual_allocation_percent = (
+                entry_cost / capital
+            ) * 100.0
+
+            stop_exit_fee = (
+                quantity * stop_exit * fee
+            )
+
+            # Final safety checks.
+            if actual_risk_percent > requested_risk + 1e-8:
+                return self._rejected(
+                    symbol,
+                    "Calculated risk exceeds requested risk limit."
+                )
+
+            if net_rrs[1] < self.minimum_net_rr:
+                return self._rejected(
+                    symbol,
+                    (
+                        f"T2 Net R:R {net_rrs[1]:.2f} "
+                        f"is below minimum {self.minimum_net_rr:.2f}."
+                    )
+                )
+
+            return RiskResult(
+                symbol=symbol,
+                valid=True,
+                approved=True,
+                reason="Risk checks passed.",
+
+                entry_price=entry,
+                stop_loss=stop,
+                target_1=t1,
+                target_2=t2,
+                target_3=t3 or 0.0,
+
+                position_quantity=quantity,
+                position_value_usdt=position_value,
+                estimated_entry_cost_usdt=entry_cost,
+
+                actual_risk_usdt=actual_risk,
+                actual_risk_percent=actual_risk_percent,
+
+                estimated_stop_exit_fee_usdt=stop_exit_fee,
+                estimated_exit_fee_usdt=stop_exit_fee,
+
+                estimated_exit_fee_t1_usdt=exit_fees[0],
+                estimated_exit_fee_t2_usdt=exit_fees[1],
+                estimated_exit_fee_t3_usdt=exit_fees[2],
+
+                estimated_net_profit_t1_usdt=net_profits[0],
+                estimated_net_profit_t2_usdt=net_profits[1],
+                estimated_net_profit_t3_usdt=net_profits[2],
+
+                gross_rr_t1=gross_rrs[0],
+                gross_rr_t2=gross_rrs[1],
+                gross_rr_t3=gross_rrs[2],
+
+                net_rr_t1=net_rrs[0],
+                net_rr_t2=net_rrs[1],
+                net_rr_t3=net_rrs[2],
+
+                capital_usdt=capital,
+                risk_limit_percent=requested_risk,
+                allocation_percent=actual_allocation_percent,
+
+                entry_fee_rate=fee,
+                exit_fee_rate=fee,
+                slippage_rate=slippage,
+            )
+
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            return self._rejected(
+                symbol,
+                f"Risk calculation failed: {exc}"
+            )
+
+    def calculate_risk(self, *args, **kwargs) -> RiskResult:
+        """Compatibility alias for callers using calculate_risk()."""
+        return self.calculate(*args, **kwargs)
+
+    # ---------------------------------------------------------
+    # Helpers
+    # ---------------------------------------------------------
+
+    def _rejected(self, symbol: str, reason: str) -> RiskResult:
+        return RiskResult(
+            symbol=symbol,
+            valid=False,
+            approved=False,
+            reason=reason,
+        )
 
     @staticmethod
-    def _round_down_quantity(
+    def _get(obj: Any, key: str, default=None):
+        if obj is None:
+            return default
+
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+
+        return getattr(obj, key, default)
+
+    def _read_price(
+        self,
+        obj: Any,
+        names: tuple[str, ...],
+        required: bool = True,
+    ) -> Optional[float]:
+
+        for name in names:
+            value = self._get(obj, name, None)
+
+            if value is None:
+                continue
+
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+
+            if number > 0:
+                return number
+
+        if required:
+            return None
+
+        return None
+
+    @staticmethod
+    def _positive(value: Any, name: str) -> float:
+        number = float(value)
+
+        if number <= 0:
+            raise ValueError(f"{name} must be greater than zero.")
+
+        return number
+
+    @staticmethod
+    def _positive_or_zero(value: Any, name: str) -> float:
+        number = float(value)
+
+        if number < 0:
+            raise ValueError(f"{name} cannot be negative.")
+
+        return number
+
+    @staticmethod
+    def _floor_to_step(
         quantity: float,
-        precision: int,
+        step_size: float,
     ) -> float:
 
-        if quantity <= 0:
-            return 0.0
+        step = Decimal(str(step_size))
+        amount = Decimal(str(quantity))
 
-        multiplier = 10 ** precision
+        if step <= 0:
+            raise ValueError("step_size must be greater than zero.")
 
-        return floor(
-            quantity * multiplier
-        ) / multiplier
+        rounded = (
+            (amount / step).to_integral_value(
+                rounding=ROUND_DOWN
+            ) * step
+        )
 
-
-# ============================================================
-# MODULE EXPORTS
-# ============================================================
-
-__all__ = [
-    "RiskResult",
-    "RiskManager",
-]
+        return float(rounded)
