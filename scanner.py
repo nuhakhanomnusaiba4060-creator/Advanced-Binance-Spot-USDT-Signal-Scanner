@@ -189,7 +189,6 @@ class Scanner:
         "trade_direction",
     )
 
-    # Internal configuration must not be overwritten by stages.
     INTERNAL_PROTECTED_FIELDS = {
         "max_signals",
         "scan_started_at",
@@ -377,9 +376,7 @@ class Scanner:
 
         for signal in ranked_signals:
 
-            # ------------------------------------------
             # Read signal classification
-            # ------------------------------------------
 
             signal_type = self._read_first_available_field(
                 signal,
@@ -392,16 +389,14 @@ class Scanner:
 
             if normalized_type not in self.APPROVED_SIGNAL_TYPES:
 
-               warnings.append(
-    "A signal with missing or unapproved "
-    "signal_type/classification was excluded.
-    ) 
+                warnings.append(
+                    "A signal with missing or unapproved "
+                    "signal_type/classification was excluded."
+                )
 
                 continue
 
-            # ------------------------------------------
             # Read trade direction
-            # ------------------------------------------
 
             direction = self._read_first_available_field(
                 signal,
@@ -414,6 +409,7 @@ class Scanner:
 
             # Direction may be inferred only when the
             # classification is explicitly approved.
+
             if normalized_direction is None:
                 normalized_direction = "BUY"
 
@@ -425,9 +421,7 @@ class Scanner:
 
                 continue
 
-            # ------------------------------------------
             # Validate trading symbol
-            # ------------------------------------------
 
             symbol = self._read_signal_field(
                 signal,
@@ -459,9 +453,7 @@ class Scanner:
 
                 continue
 
-            # ------------------------------------------
             # Reject duplicate symbols
-            # ------------------------------------------
 
             if normalized_symbol in seen_symbols:
 
@@ -476,9 +468,7 @@ class Scanner:
 
             safe_signals.append(signal)
 
-            # ------------------------------------------
             # Maximum signal limit
-            # ------------------------------------------
 
             if len(safe_signals) >= self.max_signals:
                 break
@@ -497,9 +487,6 @@ class Scanner:
 
         key = self.STAGE_OUTPUTS[stage_name]
 
-        # Validate the current stage's own output.
-        # Never rely on accumulated shared context.
-
         if key not in stage_output:
 
             raise ScannerError(
@@ -514,9 +501,7 @@ class Scanner:
                 f"Stage {stage_name} returned None for '{key}'."
             )
 
-        # ----------------------------------------------
         # Collection outputs
-        # ----------------------------------------------
 
         if key in self.COLLECTION_OUTPUTS:
 
@@ -529,9 +514,7 @@ class Scanner:
 
             return len(normalized)
 
-        # ----------------------------------------------
         # Market data
-        # ----------------------------------------------
 
         if stage_name == "fetch_market":
 
@@ -547,9 +530,7 @@ class Scanner:
 
             return self._count(value)
 
-        # ----------------------------------------------
         # BTC market regime
-        # ----------------------------------------------
 
         if stage_name == "analyze_btc":
 
@@ -628,10 +609,6 @@ class Scanner:
                 f"Starting scanner stage: {stage_name}",
             )
 
-            # ------------------------------------------
-            # Isolated handler context
-            # ------------------------------------------
-
             handler_context = deepcopy(context)
 
             output = handler(handler_context)
@@ -642,12 +619,9 @@ class Scanner:
                     f"{stage_name} must return a dictionary."
                 )
 
-            # Isolate stage output before validation.
             stage_output = deepcopy(output)
 
-            # ------------------------------------------
             # Protect immutable scanner context
-            # ------------------------------------------
 
             protected_values = {
                 **self.PROTECTED_CONTEXT,
@@ -667,19 +641,15 @@ class Scanner:
                         f"protected '{key}'."
                     )
 
-            # ------------------------------------------
             # Validate stage output independently
-            # ------------------------------------------
 
             count = self._validate_stage_output(
                 stage_name,
                 stage_output,
             )
 
-            # ------------------------------------------
             # Prevent stages from replacing internal
             # scanner configuration.
-            # ------------------------------------------
 
             for key in self.INTERNAL_PROTECTED_FIELDS:
                 stage_output.pop(key, None)
@@ -688,9 +658,11 @@ class Scanner:
                 stage_output.pop(key, None)
 
             # Merge only after successful validation.
+
             context.update(stage_output)
 
             # Reassert immutable restrictions.
+
             context.update(self.PROTECTED_CONTEXT)
 
             context["max_signals"] = self.max_signals
@@ -785,9 +757,7 @@ class Scanner:
 
         try:
 
-            # ------------------------------------------
             # Initial context validation
-            # ------------------------------------------
 
             if initial_context is not None:
 
@@ -818,14 +788,13 @@ class Scanner:
                     context[key] = value
 
             # Reassert scanner restrictions.
+
             context.update(self.PROTECTED_CONTEXT)
 
             context["max_signals"] = self.max_signals
             context["scan_started_at"] = started_at
 
-            # ------------------------------------------
             # Execute all required stages sequentially
-            # ------------------------------------------
 
             success = True
             status = "COMPLETED"
@@ -846,11 +815,10 @@ class Scanner:
 
                     # Fail closed:
                     # No downstream stage execution.
+
                     break
 
-            # ------------------------------------------
             # Final signal validation
-            # ------------------------------------------
 
             if success:
 
@@ -887,9 +855,7 @@ class Scanner:
 
             self._scan_lock.release()
 
-        # ----------------------------------------------
         # Build structured result
-        # ----------------------------------------------
 
         market_data = context.get("market_data")
 
