@@ -2,7 +2,7 @@
 """
 File: pipeline_adapters.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 1.0.2
+Version: 1.0.3
 Python: 3.11+
 
 Purpose:
@@ -17,13 +17,15 @@ Safety:
 - Fail closed on missing or invalid data.
 - Maximum three ranked signals.
 
-Version 1.0.2:
+Version 1.0.3:
 - Fixes ranking candidate integration.
 - Carries authoritative validation, scoring, risk,
   entry and liquidity results into SignalRanker.
 - Requires explicit risk approval.
 - Requires explicit validation approval.
 - Preserves explicit BUY direction before ranking.
+- Requires explicit BUY direction after ranking.
+- Rejects ranked symbols not approved for ranking.
 - Supports RankingResult.ranked_signals.
 - Uses RankedSignal.classification.
 - Preserves all nine pipeline stages.
@@ -35,7 +37,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 
-ADAPTER_VERSION = "1.0.2"
+ADAPTER_VERSION = "1.0.3"
 
 REQUIRED_STAGES = (
     "fetch_market",
@@ -1234,6 +1236,12 @@ class PipelineAdapter:
             self.services.ranked_signal_extractor,
         )
 
+        # Only symbols approved before ranking may be returned.
+        approved_symbols = {
+            require_symbol(candidate)
+            for candidate in ranking_candidates
+        }
+
         safe_ranked = []
         seen_ranked = set()
 
@@ -1242,6 +1250,14 @@ class PipelineAdapter:
             try:
                 symbol = require_symbol(signal)
             except PipelineAdapterError:
+                continue
+
+            # Reject symbols that were not approved for ranking.
+            if symbol not in approved_symbols:
+                continue
+
+            # Enforce BUY direction again after ranking.
+            if not candidate_is_buy(signal):
                 continue
 
             classification = ranked_classification(
@@ -1307,19 +1323,20 @@ def build_stage_handlers(
 # CHANGE LOG
 # ---------------------------------------------------------------------
 
-# Version 1.0.2
-# 1. Fixed ranking candidate integration.
+# Version 1.0.3
+# 1. Preserves all nine pipeline stages.
 # 2. Carries validation_result as validation.
 # 3. Carries scoring, risk_result, entry_plan and liquidity.
 # 4. Requires risk_result.approved is True.
 # 5. Requires validation_result.approved is True.
 # 6. Preserves explicit BUY direction before ranking.
-# 7. Extracts RankingResult.ranked_signals.
-# 8. Uses RankedSignal.classification.
-# 9. Preserves duplicate protection and maximum three signals.
-# 10. Preserves the nine-stage pipeline.
+# 7. Requires explicit BUY direction after ranking.
+# 8. Rejects symbols not approved before ranking.
+# 9. Extracts RankingResult.ranked_signals.
+# 10. Uses RankedSignal.classification.
+# 11. Preserves duplicate protection and maximum three signals.
 #
 # Test Status:
-# - Static code preparation: completed.
+# - Static review: completed.
 # - Automated tests: NOT RUN.
 # - Full integration: NOT VERIFIED.
