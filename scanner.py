@@ -2,7 +2,7 @@
 """
 File: scanner.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.3
+Version: 4.0.4
 Python: 3.11+
 
 Sequential, fail-closed scanner orchestration.
@@ -14,7 +14,16 @@ Responsibilities:
 - Prevent overlapping scan runs.
 - Enforce Binance Spot USDT BUY-only restrictions.
 - Enforce a maximum of three final signals.
+- Support signal_type and classification aliases.
+- Reject duplicate symbols.
+- Protect scanner configuration and operational context.
 - Return structured scan results.
+
+Trading scope:
+- Binance Spot USDT only.
+- BUY-only.
+- Scalping and short-term signals.
+- Maximum intended holding period: 48 hours.
 
 Engine-specific adapters are injected through stage_handlers.
 No trade execution is performed by this module.
@@ -32,6 +41,10 @@ import logging
 import time
 import traceback
 
+
+# ======================================================
+# RESULT MODELS
+# ======================================================
 
 @dataclass
 class StageResult:
@@ -78,13 +91,16 @@ class ScannerResult:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "duration_seconds": round(self.duration_seconds, 3),
+
             "total_market_symbols": self.total_market_symbols,
             "selected_candidates": self.selected_candidates,
             "analyzed_candidates": self.analyzed_candidates,
             "validated_candidates": self.validated_candidates,
+
             "final_signals": [
                 serialize(item) for item in self.final_signals
             ],
+
             "stages": [
                 {
                     "name": stage.name,
@@ -97,18 +113,23 @@ class ScannerResult:
                 }
                 for stage in self.stages
             ],
+
             "errors": list(self.errors),
             "warnings": list(self.warnings),
         }
 
 
 class ScannerError(Exception):
-    """Raised for critical scanner orchestration failures."""
+    """Critical scanner orchestration failure."""
 
+
+# ======================================================
+# MAIN SCANNER
+# ======================================================
 
 class Scanner:
 
-    VERSION = "4.0.3"
+    VERSION = "4.0.4"
 
     REQUIRED_STAGES = (
         "fetch_market",
@@ -156,6 +177,24 @@ class Scanner:
         "EXCELLENT BUY",
     }
 
+    SIGNAL_TYPE_FIELDS = (
+        "signal_type",
+        "classification",
+        "type",
+    )
+
+    DIRECTION_FIELDS = (
+        "direction",
+        "side",
+        "trade_direction",
+    )
+
+    # Internal configuration must not be overwritten by stages.
+    INTERNAL_PROTECTED_FIELDS = {
+        "max_signals",
+        "scan_started_at",
+    }
+
     def __init__(
         self,
         stage_handlers: dict[str, Callable],
@@ -196,13 +235,14 @@ class Scanner:
 
         self.max_signals = max_signals
         self.fail_on_missing_stage = fail_on_missing_stage
+
         self._scan_lock = Lock()
 
         self._validate_handlers()
 
-    # --------------------------------------------------
-    # Configuration validation
-    # --------------------------------------------------
+    # ==================================================
+    # CONFIGURATION VALIDATION
+    # ==================================================
 
     def _validate_handlers(self) -> None:
 
@@ -220,14 +260,17 @@ class Scanner:
 
         for name, handler in self.stage_handlers.items():
 
-            if not isinstance(name, str) or not callable(handler):
+            if (
+                not isinstance(name, str)
+                or not callable(handler)
+            ):
                 raise ScannerError(
                     f"Invalid stage handler: {name!r}"
                 )
 
-    # --------------------------------------------------
-    # Utility methods
-    # --------------------------------------------------
+    # ==================================================
+    # UTILITY METHODS
+    # ==================================================
 
     @staticmethod
     def _utc_now() -> str:
@@ -258,9 +301,9 @@ class Scanner:
         if callable(method):
             method(message)
 
-    # --------------------------------------------------
-    # Signal field helpers
-    # --------------------------------------------------
+    # ==================================================
+    # SIGNAL FIELD HELPERS
+    # ==================================================
 
     @staticmethod
     def _read_signal_field(
@@ -277,11 +320,51 @@ class Scanner:
     @staticmethod
     def _normalize_enum_value(value: Any) -> Any:
 
+        if value is None:
+            return None
+
         return getattr(value, "value", value)
 
-    # --------------------------------------------------
-    # Final Spot BUY-only signal filter
-    # --------------------------------------------------
+    @classmethod
+    def _read_first_available_field(
+        cls,
+        signal: Any,
+        field_names: tuple[str, ...],
+    ) -> Any:
+
+        for field_name in field_names:
+
+            value = cls._read_signal_field(
+                signal,
+                field_name,
+                None,
+            )
+
+            value = cls._normalize_enum_value(value)
+
+            if value is None:
+                continue
+
+            if isinstance(value, str) and not value.strip():
+                continue
+
+            return value
+
+        return None
+
+    @staticmethod
+    def _normalize_text(value: Any) -> Optional[str]:
+
+        if value is None:
+            return None
+
+        normalized = str(value).strip().upper()
+
+        return normalized if normalized else None
+
+    # ==================================================
+    # FINAL SPOT BUY-ONLY SIGNAL FILTER
+    # ==================================================
 
     def _filter_approved_signals(
         self,
@@ -290,27 +373,61 @@ class Scanner:
     ) -> list[Any]:
 
         safe_signals = []
+        seen_symbols = set()
 
         for signal in ranked_signals:
 
-            direction = self._read_signal_field(
+            # ------------------------------------------
+            # Read signal classification
+            # ------------------------------------------
+
+            signal_type = self._read_first_available_field(
                 signal,
-                "direction",
-                None,
+                self.SIGNAL_TYPE_FIELDS,
             )
 
-            if direction is None:
-                direction = self._read_signal_field(
-                    signal,
-                    "side",
-                    None,
+            normalized_type = self._normalize_text(
+                signal_type
+            )
+
+            if normalized_type not in self.APPROVED_SIGNAL_TYPES:
+
+                warnings.append(
+                    "A signal with missing or unapproved "
+                    "signal classification was excluded."
                 )
 
-            signal_type = self._read_signal_field(
+                continue
+
+            # ------------------------------------------
+            # Read trade direction
+            # ------------------------------------------
+
+            direction = self._read_first_available_field(
                 signal,
-                "signal_type",
-                None,
+                self.DIRECTION_FIELDS,
             )
+
+            normalized_direction = self._normalize_text(
+                direction
+            )
+
+            # Direction may be inferred only when the
+            # classification is explicitly approved.
+            if normalized_direction is None:
+                normalized_direction = "BUY"
+
+            if normalized_direction != "BUY":
+
+                warnings.append(
+                    "A non-BUY ranked candidate was excluded."
+                )
+
+                continue
+
+            # ------------------------------------------
+            # Validate trading symbol
+            # ------------------------------------------
 
             symbol = self._read_signal_field(
                 signal,
@@ -318,60 +435,59 @@ class Scanner:
                 None,
             )
 
-            direction = self._normalize_enum_value(direction)
-            signal_type = self._normalize_enum_value(signal_type)
+            if not isinstance(symbol, str):
 
-            normalized_direction = (
-                str(direction).strip().upper()
-                if direction is not None
-                else None
-            )
-
-            normalized_type = (
-                str(signal_type).strip().upper()
-                if signal_type is not None
-                else None
-            )
-
-            # Signal type is mandatory and must be approved.
-            if normalized_type not in self.APPROVED_SIGNAL_TYPES:
                 warnings.append(
-                    "A signal with missing or unapproved "
-                    "signal_type was excluded."
+                    "A candidate with an invalid symbol "
+                    "was excluded."
                 )
+
                 continue
 
-            # Some signal models do not expose direction.
-            # In that case, infer BUY only from an approved type.
-            if normalized_direction is None:
-                normalized_direction = "BUY"
+            normalized_symbol = symbol.strip().upper()
 
-            # LONG is deliberately not accepted.
-            if normalized_direction != "BUY":
-                warnings.append(
-                    "A non-BUY ranked candidate was excluded."
-                )
-                continue
-
-            # Only valid USDT-quoted symbols are accepted.
             if (
-                not isinstance(symbol, str)
-                or not symbol.strip()
-                or not symbol.strip().upper().endswith("USDT")
+                not normalized_symbol
+                or not normalized_symbol.endswith("USDT")
+                or len(normalized_symbol) <= 4
             ):
+
                 warnings.append(
                     "A non-USDT or unidentified ranked "
                     "candidate was excluded."
                 )
+
                 continue
+
+            # ------------------------------------------
+            # Reject duplicate symbols
+            # ------------------------------------------
+
+            if normalized_symbol in seen_symbols:
+
+                warnings.append(
+                    f"Duplicate signal excluded: "
+                    f"{normalized_symbol}"
+                )
+
+                continue
+
+            seen_symbols.add(normalized_symbol)
 
             safe_signals.append(signal)
 
-        return safe_signals[:self.max_signals]
+            # ------------------------------------------
+            # Maximum signal limit
+            # ------------------------------------------
 
-    # --------------------------------------------------
-    # Independent stage output validation
-    # --------------------------------------------------
+            if len(safe_signals) >= self.max_signals:
+                break
+
+        return safe_signals
+
+    # ==================================================
+    # INDEPENDENT STAGE OUTPUT VALIDATION
+    # ==================================================
 
     def _validate_stage_output(
         self,
@@ -381,9 +497,11 @@ class Scanner:
 
         key = self.STAGE_OUTPUTS[stage_name]
 
-        # Critical: inspect this stage's own return value.
-        # Never use the accumulated shared context here.
+        # Validate the current stage's own output.
+        # Never rely on accumulated shared context.
+
         if key not in stage_output:
+
             raise ScannerError(
                 f"Stage {stage_name} did not provide '{key}'."
             )
@@ -391,32 +509,73 @@ class Scanner:
         value = stage_output[key]
 
         if value is None:
+
             raise ScannerError(
                 f"Stage {stage_name} returned None for '{key}'."
             )
 
+        # ----------------------------------------------
+        # Collection outputs
+        # ----------------------------------------------
+
         if key in self.COLLECTION_OUTPUTS:
 
-            normalized = self._as_list(value, key)
+            normalized = self._as_list(
+                value,
+                key,
+            )
+
             stage_output[key] = normalized
 
             return len(normalized)
 
+        # ----------------------------------------------
+        # Market data
+        # ----------------------------------------------
+
         if stage_name == "fetch_market":
 
-            if not isinstance(value, (dict, list, tuple)):
+            if not isinstance(
+                value,
+                (dict, list, tuple),
+            ):
+
                 raise ScannerError(
-                    "'market_data' must be a dictionary or sequence."
+                    "'market_data' must be a dictionary "
+                    "or sequence."
                 )
 
             return self._count(value)
+
+        # ----------------------------------------------
+        # BTC market regime
+        # ----------------------------------------------
 
         if stage_name == "analyze_btc":
 
             if isinstance(
                 value,
-                (str, bytes, int, float, bool, list, tuple, set),
+                (
+                    str,
+                    bytes,
+                    int,
+                    float,
+                    bool,
+                    list,
+                    tuple,
+                    set,
+                ),
             ):
+
+                raise ScannerError(
+                    "'btc_regime' must be a structured result."
+                )
+
+            if not isinstance(value, (dict,)) and not (
+                is_dataclass(value)
+                or hasattr(value, "__dict__")
+            ):
+
                 raise ScannerError(
                     "'btc_regime' must be a structured result."
                 )
@@ -427,9 +586,9 @@ class Scanner:
             f"No output validation rule for stage: {stage_name}"
         )
 
-    # --------------------------------------------------
-    # Stage execution
-    # --------------------------------------------------
+    # ==================================================
+    # STAGE EXECUTION
+    # ==================================================
 
     def _execute_stage(
         self,
@@ -469,43 +628,72 @@ class Scanner:
                 f"Starting scanner stage: {stage_name}",
             )
 
-            # Deep copy prevents nested mutations from leaking
-            # into the scanner's shared context.
+            # ------------------------------------------
+            # Isolated handler context
+            # ------------------------------------------
+
             handler_context = deepcopy(context)
 
             output = handler(handler_context)
 
             if not isinstance(output, dict):
+
                 raise ScannerError(
                     f"{stage_name} must return a dictionary."
                 )
 
-            # Isolate returned objects before validation/merge.
+            # Isolate stage output before validation.
             stage_output = deepcopy(output)
 
-            # Reject attempts to alter immutable restrictions.
-            for key, required_value in self.PROTECTED_CONTEXT.items():
+            # ------------------------------------------
+            # Protect immutable scanner context
+            # ------------------------------------------
+
+            protected_values = {
+                **self.PROTECTED_CONTEXT,
+                "max_signals": self.max_signals,
+                "scan_started_at": context["scan_started_at"],
+            }
+
+            for key, required_value in protected_values.items():
 
                 if (
                     key in stage_output
                     and stage_output[key] != required_value
                 ):
+
                     raise ScannerError(
                         f"{stage_name} attempted to override "
                         f"protected '{key}'."
                     )
 
-            # Validate the current stage output before merging.
+            # ------------------------------------------
+            # Validate stage output independently
+            # ------------------------------------------
+
             count = self._validate_stage_output(
                 stage_name,
                 stage_output,
             )
 
-            # Merge only after successful independent validation.
+            # ------------------------------------------
+            # Prevent stages from replacing internal
+            # scanner configuration.
+            # ------------------------------------------
+
+            for key in self.INTERNAL_PROTECTED_FIELDS:
+                stage_output.pop(key, None)
+
+            for key in self.PROTECTED_CONTEXT:
+                stage_output.pop(key, None)
+
+            # Merge only after successful validation.
             context.update(stage_output)
 
             # Reassert immutable restrictions.
             context.update(self.PROTECTED_CONTEXT)
+
+            context["max_signals"] = self.max_signals
 
             duration = time.monotonic() - started
 
@@ -553,9 +741,9 @@ class Scanner:
 
             return False
 
-    # --------------------------------------------------
-    # Scan execution
-    # --------------------------------------------------
+    # ==================================================
+    # SCAN EXECUTION
+    # ==================================================
 
     def scan_once(
         self,
@@ -563,6 +751,7 @@ class Scanner:
     ) -> ScannerResult:
 
         if not self._scan_lock.acquire(blocking=False):
+
             raise ScannerError(
                 "A scanner run is already in progress."
             )
@@ -576,8 +765,10 @@ class Scanner:
 
         context: dict[str, Any] = {
             **self.PROTECTED_CONTEXT,
+
             "max_signals": self.max_signals,
             "scan_started_at": started_at,
+
             "market_data": None,
             "selected_candidates": [],
             "filtered_candidates": [],
@@ -594,14 +785,18 @@ class Scanner:
 
         try:
 
+            # ------------------------------------------
+            # Initial context validation
+            # ------------------------------------------
+
             if initial_context is not None:
 
                 if not isinstance(initial_context, dict):
+
                     raise ScannerError(
                         "initial_context must be a dictionary."
                     )
 
-                # Deep copy caller-supplied data.
                 supplied_context = deepcopy(initial_context)
 
                 for key, value in supplied_context.items():
@@ -609,20 +804,28 @@ class Scanner:
                     if key in self.PROTECTED_CONTEXT:
 
                         if value != self.PROTECTED_CONTEXT[key]:
+
                             raise ScannerError(
-                                f"initial_context cannot override '{key}'."
+                                f"initial_context cannot override "
+                                f"'{key}'."
                             )
 
                         continue
 
-                    if key == "max_signals":
+                    if key in self.INTERNAL_PROTECTED_FIELDS:
                         continue
 
                     context[key] = value
 
-            # Reassert immutable restrictions.
+            # Reassert scanner restrictions.
             context.update(self.PROTECTED_CONTEXT)
+
             context["max_signals"] = self.max_signals
+            context["scan_started_at"] = started_at
+
+            # ------------------------------------------
+            # Execute all required stages sequentially
+            # ------------------------------------------
 
             success = True
             status = "COMPLETED"
@@ -641,21 +844,26 @@ class Scanner:
                     success = False
                     status = "FAILED"
 
-                    # Fail closed: do not execute downstream stages.
+                    # Fail closed:
+                    # No downstream stage execution.
                     break
+
+            # ------------------------------------------
+            # Final signal validation
+            # ------------------------------------------
 
             if success:
 
                 ranked = context["ranked_signals"]
 
-                context["ranked_signals"] = (
-                    self._filter_approved_signals(
-                        ranked,
-                        warnings,
-                    )
+                approved = self._filter_approved_signals(
+                    ranked,
+                    warnings,
                 )
 
-                if not context["ranked_signals"]:
+                context["ranked_signals"] = approved
+
+                if not approved:
                     status = "NO_APPROVED_SIGNALS"
 
         except Exception as exc:
@@ -679,6 +887,10 @@ class Scanner:
 
             self._scan_lock.release()
 
+        # ----------------------------------------------
+        # Build structured result
+        # ----------------------------------------------
+
         market_data = context.get("market_data")
 
         result = ScannerResult(
@@ -688,7 +900,9 @@ class Scanner:
             finished_at=finished_at,
             duration_seconds=duration,
 
-            total_market_symbols=self._count(market_data),
+            total_market_symbols=self._count(
+                market_data
+            ),
 
             selected_candidates=len(
                 context.get("selected_candidates", [])
@@ -722,9 +936,9 @@ class Scanner:
 
         return result
 
-    # --------------------------------------------------
-    # Health information
-    # --------------------------------------------------
+    # ==================================================
+    # HEALTH CHECK
+    # ==================================================
 
     def health_check(self) -> dict[str, Any]:
 
@@ -742,12 +956,19 @@ class Scanner:
 
         return {
             "healthy": not missing and not invalid,
+
             "version": self.VERSION,
+
             "trading_mode": "SPOT",
             "quote_asset": "USDT",
             "allowed_direction": "BUY",
+
             "max_signals": self.max_signals,
-            "required_stages": list(self.REQUIRED_STAGES),
+
+            "required_stages": list(
+                self.REQUIRED_STAGES
+            ),
+
             "missing_stages": missing,
             "invalid_handlers": invalid,
         }
