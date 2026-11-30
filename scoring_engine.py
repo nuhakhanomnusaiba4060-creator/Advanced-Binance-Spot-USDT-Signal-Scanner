@@ -2,105 +2,84 @@
 """
 File: scoring_engine.py
 System: Binance Spot Smart Signal Scanner V4
-Code Version: 4.0.0
-Formula Version: 4.0
+Version: 4.0.1
+Formula Version: 4.0.1
 Python: 3.11+
 
 Purpose:
-- Combine the seven intelligence layers.
-- Calculate weighted signal scores.
-- Apply explicit validation gates.
-- Classify approved signal candidates.
-- Preserve missing-data transparency.
+- Calculate a weighted 7-layer signal score.
+- Validate required analysis layers.
+- Enforce mandatory approval gates.
+- Classify approved Spot BUY signals.
+- Provide a stable ScoringResult interface.
 
-Spot only:
-- No futures.
-- No margin.
-- No short selling.
+Dependencies:
+- Python standard library only.
 
-Important:
-- A high score is not a guarantee of profitability.
-- This module does not execute trades.
-- This module does not independently approve final signals.
+Restrictions:
+- Binance Spot USDT only.
+- BUY only.
+- No Futures, Margin, Short or order execution.
 """
 
 from __future__ import annotations
 
-import math
-
 from dataclasses import dataclass, asdict
-from typing import Any, Optional
+from math import isfinite
+from typing import Any, Dict, Optional, Tuple
 
 
-@dataclass(frozen=True)
-class LayerContribution:
-    layer: str
-    weight: float
-    raw_score: Optional[float]
-    weighted_points: Optional[float]
-    available: bool
-    reason: Optional[str]
-
+# ============================================================
+# RESULT MODEL
+# ============================================================
 
 @dataclass(frozen=True)
 class ScoringResult:
     valid: bool
     approved: bool
-
+    score: float
     classification: str
-    total_score: Optional[float]
 
-    excellent_threshold: float
-    strong_threshold: float
+    layer_scores: Dict[str, float]
+    weighted_scores: Dict[str, float]
+    layer_weights: Dict[str, float]
 
-    available_weight: float
-    coverage_percent: float
+    gates: Dict[str, bool]
+    gates_passed: Tuple[str, ...]
+    gates_failed: Tuple[str, ...]
 
-    contributions: tuple[LayerContribution, ...]
+    missing_layers: Tuple[str, ...]
+    invalid_layers: Tuple[str, ...]
 
-    failed_gates: tuple[str, ...]
-    warnings: tuple[str, ...]
+    reasons: Tuple[str, ...]
+    warnings: Tuple[str, ...]
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self) -> Dict[str, Any]:
+        result = asdict(self)
 
+        for key in (
+            "gates_passed",
+            "gates_failed",
+            "missing_layers",
+            "invalid_layers",
+            "reasons",
+            "warnings",
+        ):
+            result[key] = list(result[key])
+
+        return result
+
+    @property
+    def is_approved(self) -> bool:
+        return self.approved
+
+
+# ============================================================
+# SCORING ENGINE
+# ============================================================
 
 class ScoringEngine:
-    """
-    Seven-layer weighted scoring engine.
-
-    Expected input:
-
-    layer_scores = {
-        "btc_regime": 80,
-        "technical_structure": 90,
-        "volume_momentum": 75,
-        "liquidity_orderflow": 85,
-        "entry_quality": 80,
-        "risk_reward": 90,
-        "fundamental": 75
-    }
-
-    Scores must be normalized to 0-100 before submission.
-
-    Optional gates:
-
-    gates = {
-        "data_valid": True,
-        "spot_pair_valid": True,
-        "entry_valid": True,
-        "risk_valid": True,
-        "liquidity_valid": True,
-        "btc_permission": True
-    }
-
-    A False gate blocks approval regardless of score.
-
-    Missing layer scores are not silently replaced with zero.
-    An incomplete seven-layer score cannot be approved.
-    """
-
-    VERSION = "4.0.0"
+    VERSION = "4.0.1"
 
     LAYER_WEIGHTS = {
         "btc_regime": 15.0,
@@ -111,6 +90,20 @@ class ScoringEngine:
         "risk_reward": 10.0,
         "fundamental": 10.0,
     }
+
+    STRONG_MIN_SCORE = 75.0
+    EXCELLENT_MIN_SCORE = 85.0
+
+    REQUIRE_ALL_LAYERS = True
+
+    REQUIRED_GATES = (
+        "data_valid",
+        "spot_pair_valid",
+        "entry_valid",
+        "risk_valid",
+        "liquidity_valid",
+        "btc_permission",
+    )
 
     LAYER_ALIASES = {
         "btc_regime": (
@@ -126,12 +119,13 @@ class ScoringEngine:
         "volume_momentum": (
             "volume_momentum",
             "volume",
+            "momentum",
         ),
         "liquidity_orderflow": (
             "liquidity_orderflow",
+            "liquidity_order_flow",
             "liquidity",
             "orderflow",
-            "order_book",
         ),
         "entry_quality": (
             "entry_quality",
@@ -140,368 +134,351 @@ class ScoringEngine:
         "risk_reward": (
             "risk_reward",
             "risk",
-            "risk_management",
+            "reward_risk",
         ),
         "fundamental": (
             "fundamental",
-            "fundamentals",
+            "fundamental_onchain",
+            "onchain",
         ),
     }
 
-    DEFAULT_GATES = (
-        "data_valid",
-        "spot_pair_valid",
-        "entry_valid",
-        "risk_valid",
-        "liquidity_valid",
-        "btc_permission",
-    )
-
-    def __init__(
-        self,
-        excellent_threshold: float = 85.0,
-        strong_threshold: float = 75.0,
-        require_all_layers: bool = True,
-    ) -> None:
-
-        self.excellent_threshold = excellent_threshold
-        self.strong_threshold = strong_threshold
-        self.require_all_layers = require_all_layers
-
-        self._validate_config()
-
-    def _validate_config(self) -> None:
-
-        for name, value in (
-            ("excellent_threshold", self.excellent_threshold),
-            ("strong_threshold", self.strong_threshold),
-        ):
-            if isinstance(value, bool):
-                raise ValueError(f"{name} must be numeric.")
-
-            try:
-                number = float(value)
-            except (TypeError, ValueError, OverflowError):
-                raise ValueError(f"{name} must be numeric.")
-
-            if not math.isfinite(number):
-                raise ValueError(f"{name} must be finite.")
-
-            if not 0 <= number <= 100:
-                raise ValueError(f"{name} must be between 0 and 100.")
-
-        if self.strong_threshold >= self.excellent_threshold:
-            raise ValueError(
-                "Strong threshold must be lower than excellent threshold."
-            )
-
-        if not isinstance(self.require_all_layers, bool):
-            raise ValueError("require_all_layers must be boolean.")
-
-        total_weight = sum(self.LAYER_WEIGHTS.values())
-
-        if not math.isclose(total_weight, 100.0):
-            raise ValueError(
-                "Layer weights must total exactly 100."
-            )
-
-    @staticmethod
-    def _get_value(
-        obj: Any,
-        *names: str,
-        default: Any = None,
-    ) -> Any:
-
-        for name in names:
-            if isinstance(obj, dict):
-                if name in obj:
-                    return obj[name]
-
-            elif hasattr(obj, name):
-                return getattr(obj, name)
-
-        return default
-
-    @staticmethod
-    def _normalize_score(value: Any) -> Optional[float]:
-
-        if value is None or isinstance(value, bool):
-            return None
-
-        try:
-            score = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-
-        if not math.isfinite(score):
-            return None
-
-        if not 0 <= score <= 100:
-            return None
-
-        return score
-
-    def _extract_score(
-        self,
-        layer_data: Any,
-    ) -> tuple[Optional[float], Optional[str]]:
-
-        if layer_data is None:
-            return None, "Layer data is missing."
-
-        if isinstance(layer_data, (int, float)) and not isinstance(
-            layer_data, bool
-        ):
-            score = self._normalize_score(layer_data)
-
-            if score is None:
-                return None, "Invalid numeric score."
-
-            return score, None
-
-        raw_score = self._get_value(
-            layer_data,
-            "score",
-            "total_score",
-            "normalized_score",
-            "layer_score",
-        )
-
-        score = self._normalize_score(raw_score)
-
-        if score is None:
-            return None, "No valid normalized score found."
-
-        valid_flag = self._get_value(
-            layer_data,
-            "valid",
-            "available",
-            default=True,
-        )
-
-        if valid_flag is False:
-            return None, "Layer is marked invalid."
-
-        return score, None
-
-    def _find_layer_data(
-        self,
-        layer_scores: dict[str, Any],
-        layer_name: str,
-    ) -> Any:
-
-        for alias in self.LAYER_ALIASES[layer_name]:
-            if alias in layer_scores:
-                return layer_scores[alias]
-
-        return None
-
-    def _evaluate_gates(
-        self,
-        gates: Optional[dict[str, Any]],
-    ) -> tuple[list[str], list[str]]:
-
-        failed: list[str] = []
-        warnings: list[str] = []
-
-        if gates is None:
-            warnings.append(
-                "No validation gates supplied; final approval is blocked."
-            )
-            return failed, warnings
-
-        if not isinstance(gates, dict):
-            warnings.append(
-                "Validation gates must be supplied as a dictionary."
-            )
-            return failed, warnings
-
-        for gate_name in self.DEFAULT_GATES:
-
-            if gate_name not in gates:
-                warnings.append(
-                    f"Validation gate missing: {gate_name}"
-                )
-                failed.append(gate_name)
-                continue
-
-            value = gates[gate_name]
-
-            if not isinstance(value, bool):
-                warnings.append(
-                    f"Validation gate is not boolean: {gate_name}"
-                )
-                failed.append(gate_name)
-                continue
-
-            if value is False:
-                failed.append(gate_name)
-
-        # Additional explicitly supplied gates are also enforced.
-        for gate_name, value in gates.items():
-
-            if gate_name in self.DEFAULT_GATES:
-                continue
-
-            if not isinstance(value, bool):
-                warnings.append(
-                    f"Additional gate is not boolean: {gate_name}"
-                )
-                failed.append(str(gate_name))
-
-            elif value is False:
-                failed.append(str(gate_name))
-
-        return sorted(set(failed)), warnings
+    # --------------------------------------------------------
+    # PUBLIC API
+    # --------------------------------------------------------
 
     def analyze(
         self,
-        layer_scores: dict[str, Any],
-        gates: Optional[dict[str, Any]] = None,
+        layer_scores: Dict[str, Any],
+        gates: Optional[Dict[str, Any]] = None,
     ) -> ScoringResult:
 
+        reasons = []
+        warnings = []
+
         if not isinstance(layer_scores, dict):
-            raise TypeError(
-                "layer_scores must be a dictionary."
+            return self._invalid_result(
+                "layer_scores অবশ্যই Dictionary হতে হবে"
             )
 
-        contributions: list[LayerContribution] = []
+        normalized = {}
+        missing = []
+        invalid = []
 
-        weighted_total = 0.0
-        available_weight = 0.0
+        # ----------------------------------------------------
+        # NORMALIZE LAYER SCORES
+        # ----------------------------------------------------
 
-        missing_layers: list[str] = []
+        for layer in self.LAYER_WEIGHTS:
 
-        for layer_name, weight in self.LAYER_WEIGHTS.items():
-
-            layer_data = self._find_layer_data(
+            raw_value = self._find_layer_value(
                 layer_scores,
-                layer_name,
+                layer,
             )
 
-            raw_score, reason = self._extract_score(
-                layer_data
-            )
-
-            if raw_score is None:
-
-                missing_layers.append(layer_name)
-
-                contributions.append(
-                    LayerContribution(
-                        layer=layer_name,
-                        weight=weight,
-                        raw_score=None,
-                        weighted_points=None,
-                        available=False,
-                        reason=reason,
-                    )
-                )
-
+            if raw_value is None:
+                missing.append(layer)
                 continue
 
-            weighted_points = raw_score * weight / 100.0
+            value = self._extract_score(raw_value)
 
-            weighted_total += weighted_points
-            available_weight += weight
+            if value is None:
+                invalid.append(layer)
+                continue
 
-            contributions.append(
-                LayerContribution(
-                    layer=layer_name,
-                    weight=weight,
-                    raw_score=round(raw_score, 2),
-                    weighted_points=round(
-                        weighted_points,
-                        4,
-                    ),
-                    available=True,
-                    reason=None,
-                )
+            if not 0.0 <= value <= 100.0:
+                invalid.append(layer)
+                continue
+
+            normalized[layer] = value
+
+        if missing:
+            warnings.append(
+                "কিছু Analysis Layer-এর তথ্য পাওয়া যায়নি"
             )
 
-        coverage = available_weight
+        if invalid:
+            warnings.append(
+                "কিছু Analysis Layer-এর Score সঠিক নয়"
+            )
 
-        failed_gates, gate_warnings = self._evaluate_gates(
-            gates
+        if self.REQUIRE_ALL_LAYERS and (
+            missing or invalid
+        ):
+            return self._incomplete_result(
+                normalized=normalized,
+                missing=missing,
+                invalid=invalid,
+                warnings=warnings,
+            )
+
+        if not normalized:
+            return self._incomplete_result(
+                normalized={},
+                missing=list(self.LAYER_WEIGHTS),
+                invalid=[],
+                warnings=["কোনো বৈধ Layer Score পাওয়া যায়নি"],
+            )
+
+        # ----------------------------------------------------
+        # WEIGHTED SCORE
+        # ----------------------------------------------------
+
+        weighted_scores = {}
+
+        for layer, score in normalized.items():
+
+            weight = self.LAYER_WEIGHTS[layer]
+
+            weighted_scores[layer] = (
+                score * weight / 100.0
+            )
+
+        total_score = sum(
+            weighted_scores.values()
         )
 
-        warnings = list(gate_warnings)
+        # All layers are mandatory in this version.
+        # Do not re-normalize incomplete layer weights.
 
-        if missing_layers:
-            warnings.append(
-                "Missing or invalid layers: "
-                + ", ".join(missing_layers)
-            )
+        total_score = round(
+            max(0.0, min(100.0, total_score)),
+            2,
+        )
 
-        if self.require_all_layers and missing_layers:
-            valid = False
-        else:
-            valid = available_weight > 0
+        # ----------------------------------------------------
+        # APPROVAL GATES
+        # ----------------------------------------------------
 
-        if not valid:
-            total_score = None
-            classification = "INSUFFICIENT_DATA"
+        normalized_gates = {}
+        gates_passed = []
+        gates_failed = []
 
-        else:
-            # When incomplete scoring is explicitly allowed,
-            # normalize over available weights.
-            total_score = (
-                weighted_total / available_weight * 100.0
-            )
+        if not isinstance(gates, dict):
+            gates = {}
 
-            total_score = round(
-                max(0.0, min(100.0, total_score)),
-                2,
-            )
+        for gate in self.REQUIRED_GATES:
 
-            if total_score >= self.excellent_threshold:
-                classification = "EXCELLENT BUY"
+            value = gates.get(gate)
 
-            elif total_score >= self.strong_threshold:
-                classification = "STRONG BUY"
+            # Only explicit True passes.
+            # Missing, False, None, 1 and "true" do not pass.
+            passed = value is True
 
+            normalized_gates[gate] = passed
+
+            if passed:
+                gates_passed.append(gate)
             else:
-                classification = "NO APPROVED SIGNAL"
+                gates_failed.append(gate)
+
+        if gates_failed:
+            reasons.append(
+                "এক বা একাধিক বাধ্যতামূলক Approval Gate পাস হয়নি"
+            )
+
+        # ----------------------------------------------------
+        # CLASSIFICATION
+        # ----------------------------------------------------
+
+        if total_score >= self.EXCELLENT_MIN_SCORE:
+            classification = "EXCELLENT BUY"
+
+        elif total_score >= self.STRONG_MIN_SCORE:
+            classification = "STRONG BUY"
+
+        else:
+            classification = "NO APPROVED SIGNAL"
+
+            reasons.append(
+                "মোট Score অনুমোদনের ন্যূনতম সীমার নিচে"
+            )
+
+        # ----------------------------------------------------
+        # FINAL APPROVAL
+        # ----------------------------------------------------
 
         approved = (
-            valid
-            and not missing_layers
-            and not failed_gates
-            and classification in (
-                "EXCELLENT BUY",
-                "STRONG BUY",
-            )
+            total_score >= self.STRONG_MIN_SCORE
+            and len(gates_failed) == 0
+            and not missing
+            and not invalid
         )
 
-        if not approved and classification in (
-            "EXCELLENT BUY",
-            "STRONG BUY",
-        ):
-            warnings.append(
-                "Score threshold reached, but approval gates failed."
+        if not approved:
+            classification = "NO APPROVED SIGNAL"
+
+        else:
+            reasons.append(
+                "সব Layer ও Approval Gate পাস হয়েছে"
             )
 
         return ScoringResult(
-            valid=valid,
+            valid=True,
             approved=approved,
+            score=total_score,
             classification=classification,
-            total_score=total_score,
-            excellent_threshold=self.excellent_threshold,
-            strong_threshold=self.strong_threshold,
-            available_weight=round(available_weight, 2),
-            coverage_percent=round(coverage, 2),
-            contributions=tuple(contributions),
-            failed_gates=tuple(failed_gates),
+
+            layer_scores=dict(normalized),
+            weighted_scores=dict(weighted_scores),
+            layer_weights=dict(self.LAYER_WEIGHTS),
+
+            gates=normalized_gates,
+            gates_passed=tuple(gates_passed),
+            gates_failed=tuple(gates_failed),
+
+            missing_layers=tuple(missing),
+            invalid_layers=tuple(invalid),
+
+            reasons=tuple(reasons),
             warnings=tuple(warnings),
         )
 
     def evaluate(
         self,
-        layer_scores: dict[str, Any],
-        gates: Optional[dict[str, Any]] = None,
+        layer_scores: Dict[str, Any],
+        gates: Optional[Dict[str, Any]] = None,
     ) -> ScoringResult:
-        """Compatibility alias for analyze()."""
+        """Compatibility alias."""
         return self.analyze(
             layer_scores=layer_scores,
             gates=gates,
         )
+
+    # --------------------------------------------------------
+    # LAYER INPUT HANDLING
+    # --------------------------------------------------------
+
+    def _find_layer_value(
+        self,
+        source: Dict[str, Any],
+        canonical_name: str,
+    ) -> Any:
+
+        aliases = self.LAYER_ALIASES.get(
+            canonical_name,
+            (canonical_name,),
+        )
+
+        for alias in aliases:
+
+            if alias in source:
+                return source[alias]
+
+        return None
+
+    @staticmethod
+    def _extract_score(value: Any) -> Optional[float]:
+
+        # A layer may provide a numeric score directly.
+        if isinstance(value, bool):
+            return None
+
+        if isinstance(value, (int, float)):
+            number = float(value)
+
+            if isfinite(number):
+                return number
+
+            return None
+
+        # Or provide a structured score.
+        if isinstance(value, dict):
+
+            for key in (
+                "score",
+                "normalized_score",
+                "value",
+            ):
+                if key in value:
+                    return ScoringEngine._extract_score(
+                        value[key]
+                    )
+
+        # Or an object containing a score attribute.
+        for key in (
+            "score",
+            "normalized_score",
+            "value",
+        ):
+            if hasattr(value, key):
+                return ScoringEngine._extract_score(
+                    getattr(value, key)
+                )
+
+        return None
+
+    # --------------------------------------------------------
+    # INVALID RESULT
+    # --------------------------------------------------------
+
+    def _invalid_result(
+        self,
+        reason: str,
+    ) -> ScoringResult:
+
+        return ScoringResult(
+            valid=False,
+            approved=False,
+            score=0.0,
+            classification="INSUFFICIENT_DATA",
+
+            layer_scores={},
+            weighted_scores={},
+            layer_weights=dict(self.LAYER_WEIGHTS),
+
+            gates={},
+            gates_passed=(),
+            gates_failed=tuple(self.REQUIRED_GATES),
+
+            missing_layers=tuple(self.LAYER_WEIGHTS),
+            invalid_layers=(),
+
+            reasons=(reason,),
+            warnings=(),
+        )
+
+    # --------------------------------------------------------
+    # INCOMPLETE RESULT
+    # --------------------------------------------------------
+
+    def _incomplete_result(
+        self,
+        normalized: Dict[str, float],
+        missing: list,
+        invalid: list,
+        warnings: list,
+    ) -> ScoringResult:
+
+        return ScoringResult(
+            valid=False,
+            approved=False,
+            score=0.0,
+            classification="INSUFFICIENT_DATA",
+
+            layer_scores=dict(normalized),
+            weighted_scores={},
+            layer_weights=dict(self.LAYER_WEIGHTS),
+
+            gates={},
+            gates_passed=(),
+            gates_failed=tuple(self.REQUIRED_GATES),
+
+            missing_layers=tuple(missing),
+            invalid_layers=tuple(invalid),
+
+            reasons=(
+                "সম্পূর্ণ ৭টি Analysis Layer ছাড়া Signal অনুমোদিত নয়",
+            ),
+            warnings=tuple(warnings),
+        )
+
+
+# ============================================================
+# MODULE EXPORTS
+# ============================================================
+
+__all__ = [
+    "ScoringResult",
+    "ScoringEngine",
+]
