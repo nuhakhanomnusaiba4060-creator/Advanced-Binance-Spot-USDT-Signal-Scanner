@@ -2,7 +2,7 @@
 """
 File: pipeline_adapters.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 1.0.1
+Version: 1.0.2
 Python: 3.11+
 
 Purpose:
@@ -17,20 +17,16 @@ Safety:
 - Fail closed on missing or invalid data.
 - Maximum three ranked signals.
 
-Important:
-Project-specific model extraction and construction are injected
-through PipelineServices callbacks. Unknown model fields and
-constructors are deliberately not guessed.
-
-Version 1.0.1:
-- Fixed RankingResult.ranked_signals extraction.
-- Uses RankedSignal.classification for final classification.
-- Enforces BUY direction before ranking.
-- Does not require direction or signal_type on RankedSignal.
-- Enforces validation.approved before ranking.
-- Normalizes classification and direction values.
-- Adds strict max_signals integer validation.
-- Preserves all nine pipeline stages and existing engine calls.
+Version 1.0.2:
+- Fixes ranking candidate integration.
+- Carries authoritative validation, scoring, risk,
+  entry and liquidity results into SignalRanker.
+- Requires explicit risk approval.
+- Requires explicit validation approval.
+- Preserves explicit BUY direction before ranking.
+- Supports RankingResult.ranked_signals.
+- Uses RankedSignal.classification.
+- Preserves all nine pipeline stages.
 """
 
 from __future__ import annotations
@@ -39,7 +35,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 
-ADAPTER_VERSION = "1.0.1"
+ADAPTER_VERSION = "1.0.2"
 
 REQUIRED_STAGES = (
     "fetch_market",
@@ -75,17 +71,20 @@ def read_value(
     names: Sequence[str],
     default: Any = None,
 ) -> Any:
-    """Read a known field from a dict or object without guessing values."""
 
     if obj is None:
         return default
 
     for name in names:
         if isinstance(obj, Mapping):
-            if name in obj:
+            if name in obj and obj[name] is not None:
                 return obj[name]
-        elif hasattr(obj, name):
-            return getattr(obj, name)
+
+        else:
+            value = getattr(obj, name, None)
+
+            if value is not None:
+                return value
 
     return default
 
@@ -95,6 +94,7 @@ def require_value(
     names: Sequence[str],
     description: str,
 ) -> Any:
+
     value = read_value(obj, names)
 
     if value is None:
@@ -107,6 +107,7 @@ def require_value(
 
 
 def require_list(value: Any, description: str) -> list:
+
     if not isinstance(value, (list, tuple)):
         raise PipelineAdapterError(
             f"{description} must be a list or tuple; "
@@ -117,10 +118,13 @@ def require_list(value: Any, description: str) -> list:
 
 
 def require_symbol(candidate: Any) -> str:
+
     symbol = read_value(candidate, ("symbol",))
 
     if not isinstance(symbol, str):
-        raise PipelineAdapterError("Candidate has no valid symbol.")
+        raise PipelineAdapterError(
+            "Candidate has no valid symbol."
+        )
 
     symbol = symbol.strip().upper()
 
@@ -130,17 +134,14 @@ def require_symbol(candidate: Any) -> str:
         )
 
     if not symbol[:-4]:
-        raise PipelineAdapterError("Empty base asset in symbol.")
+        raise PipelineAdapterError(
+            "Empty base asset in symbol."
+        )
 
     return symbol
 
 
 def normalize_text(value: Any) -> Optional[str]:
-    """
-    Normalize a string or enum-like value.
-
-    Unknown or non-string values return None.
-    """
 
     if value is None:
         return None
@@ -157,25 +158,34 @@ def normalize_text(value: Any) -> Optional[str]:
 
 
 def candle_close(candle: Any) -> float:
+
     value = read_value(
         candle,
         ("close", "close_price", "c"),
     )
 
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+    ):
         raise PipelineAdapterError(
             "Candle close price is missing or invalid."
         )
 
     if value <= 0:
-        raise PipelineAdapterError("Candle close price must be positive.")
+        raise PipelineAdapterError(
+            "Candle close price must be positive."
+        )
 
     return float(value)
 
 
 def latest_close(candles: Sequence[Any]) -> float:
+
     if not candles:
-        raise PipelineAdapterError("No candles available.")
+        raise PipelineAdapterError(
+            "No candles available."
+        )
 
     return candle_close(candles[-1])
 
@@ -185,10 +195,6 @@ def extract_collection(
     extractor: Optional[Callable[[Any], Any]],
     description: str,
 ) -> list:
-    """
-    Accept a raw list/tuple or use an explicitly supplied extractor.
-    Unknown result-model fields are never silently assumed.
-    """
 
     if isinstance(result, (list, tuple)):
         return list(result)
@@ -199,22 +205,16 @@ def extract_collection(
             "not a list. Configure its explicit extractor callback."
         )
 
-    return require_list(extractor(result), description)
+    return require_list(
+        extractor(result),
+        description,
+    )
 
 
 def extract_ranked_collection(
     result: Any,
     extractor: Optional[Callable[[Any], Any]],
 ) -> list:
-    """
-    Extract ranked signals from the known RankingResult structure.
-
-    Supported:
-    - list / tuple
-    - explicit ranked_signal_extractor callback
-    - RankingResult.ranked_signals
-    - Mapping['ranked_signals']
-    """
 
     if extractor is not None:
         return require_list(
@@ -225,7 +225,10 @@ def extract_ranked_collection(
     if isinstance(result, (list, tuple)):
         return list(result)
 
-    ranked = read_value(result, ("ranked_signals",))
+    ranked = read_value(
+        result,
+        ("ranked_signals",),
+    )
 
     if ranked is None:
         raise PipelineAdapterError(
@@ -243,9 +246,10 @@ def require_callable_result(
     callback: Optional[Callable],
     description: str,
 ) -> Callable:
+
     if callback is None or not callable(callback):
         raise PipelineAdapterError(
-            f"Required PipelineServices callback is not configured: "
+            "Required PipelineServices callback is not configured: "
             f"{description}"
         )
 
@@ -257,23 +261,16 @@ def require_callable_result(
 # ---------------------------------------------------------------------
 
 def candidate_is_buy(candidate: Any) -> bool:
-    """
-    Require an explicit BUY direction before ranking.
 
-    Missing direction is rejected. It is never inferred.
-    """
-
-    direction = read_value(candidate, ("direction", "side"))
+    direction = read_value(
+        candidate,
+        ("direction", "side"),
+    )
 
     return normalize_text(direction) == "BUY"
 
 
 def candidate_is_validated(candidate: Any) -> bool:
-    """
-    Require an explicit validation object with approved is True.
-
-    The ranker uses the same validation approval contract.
-    """
 
     validation = read_value(
         candidate,
@@ -284,17 +281,27 @@ def candidate_is_validated(candidate: Any) -> bool:
         ),
     )
 
-    approved = read_value(validation, ("approved",))
+    return (
+        read_value(validation, ("approved",)) is True
+    )
+
+
+def candidate_is_risk_approved(candidate: Any) -> bool:
+
+    risk = read_value(
+        candidate,
+        ("risk_result", "risk"),
+    )
+
+    approved = read_value(
+        risk,
+        ("approved",),
+    )
 
     return approved is True
 
 
 def ranked_classification(signal: Any) -> Optional[str]:
-    """
-    Read the actual RankedSignal classification field.
-
-    RankedSignal does not need direction or signal_type fields.
-    """
 
     value = read_value(
         signal,
@@ -310,12 +317,6 @@ def ranked_classification(signal: Any) -> Optional[str]:
 
 @dataclass
 class PipelineServices:
-    """
-    Already-initialized project services.
-
-    This class does not instantiate project engines. Their constructors
-    are intentionally left to the existing application initialization.
-    """
 
     market_data: Any
     coin_selector: Any
@@ -335,12 +336,10 @@ class PipelineServices:
     signal_validator: Any
     signal_ranker: Any
 
-    # Explicit result-model extractors.
     candidate_extractor: Optional[Callable[[Any], Any]] = None
     filtered_candidate_extractor: Optional[Callable[[Any], Any]] = None
     ranked_signal_extractor: Optional[Callable[[Any], Any]] = None
 
-    # Project-specific model builders.
     fundamental_data_builder: Optional[Callable] = None
     risk_input_builder: Optional[Callable] = None
     layer_score_builder: Optional[Callable] = None
@@ -348,18 +347,13 @@ class PipelineServices:
     validation_result_checker: Optional[Callable] = None
     ranking_candidate_builder: Optional[Callable] = None
 
-    # Optional snapshot mapping builder.
     snapshots_builder: Optional[Callable] = None
 
-    # Configuration.
     btc_timeframes: tuple[str, ...] = DEFAULT_BTC_TIMEFRAMES
     analysis_timeframes: tuple[str, ...] = DEFAULT_ANALYSIS_TIMEFRAMES
     max_candidates: Optional[int] = None
     max_signals: int = 3
     minimum_net_rr: Optional[float] = None
-
-    # Fundamental data freshness and other policies are enforced
-    # by the underlying engines and their configured builders.
 
 
 # ---------------------------------------------------------------------
@@ -368,10 +362,12 @@ class PipelineServices:
 
 @dataclass
 class PipelineAdapter:
+
     services: PipelineServices
     logger: Any = None
 
     def __post_init__(self) -> None:
+
         if not isinstance(self.services, PipelineServices):
             raise TypeError(
                 "services must be a PipelineServices instance."
@@ -406,9 +402,12 @@ class PipelineAdapter:
 
         for name in REQUIRED_STAGES:
             if not callable(getattr(self, name, None)):
-                raise ValueError(f"Missing adapter stage: {name}")
+                raise ValueError(
+                    f"Missing adapter stage: {name}"
+                )
 
     def _log(self, level: str, message: str) -> None:
+
         if self.logger is None:
             return
 
@@ -423,6 +422,7 @@ class PipelineAdapter:
         timeframe: str,
         limit: int = 300,
     ) -> list:
+
         result = self.services.market_data.get_klines(
             symbol,
             timeframe,
@@ -442,12 +442,19 @@ class PipelineAdapter:
 
         return candles
 
-    def _get_snapshot(self, symbol: str, snapshots: Mapping) -> Any:
+    def _get_snapshot(
+        self,
+        symbol: str,
+        snapshots: Mapping,
+    ) -> Any:
+
         snapshot = snapshots.get(symbol)
 
         if snapshot is None:
-            snapshot = self.services.market_data.get_market_snapshot(
-                symbol
+            snapshot = (
+                self.services.market_data.get_market_snapshot(
+                    symbol
+                )
             )
 
         if snapshot is None:
@@ -457,7 +464,12 @@ class PipelineAdapter:
 
         return snapshot
 
-    def _current_price(self, snapshot: Any, candles: Sequence) -> float:
+    def _current_price(
+        self,
+        snapshot: Any,
+        candles: Sequence,
+    ) -> float:
+
         value = read_value(
             snapshot,
             ("last_price", "lastPrice", "price"),
@@ -470,7 +482,9 @@ class PipelineAdapter:
             isinstance(value, bool)
             or not isinstance(value, (int, float))
         ):
-            raise PipelineAdapterError("Invalid current market price.")
+            raise PipelineAdapterError(
+                "Invalid current market price."
+            )
 
         if value <= 0:
             raise PipelineAdapterError(
@@ -479,18 +493,26 @@ class PipelineAdapter:
 
         return float(value)
 
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
     # STAGE 1: FETCH MARKET
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
 
     def fetch_market(self, context: dict) -> dict:
-        tickers = self.services.market_data.get_all_market_tickers()
+
+        tickers = (
+            self.services.market_data.get_all_market_tickers()
+        )
 
         if not isinstance(tickers, (list, tuple)) or not tickers:
-            raise PipelineAdapterError("Market ticker data is empty.")
+            raise PipelineAdapterError(
+                "Market ticker data is empty."
+            )
 
         btc_candles = {
-            timeframe: self._get_candles("BTCUSDT", timeframe)
+            timeframe: self._get_candles(
+                "BTCUSDT",
+                timeframe,
+            )
             for timeframe in self.services.btc_timeframes
         }
 
@@ -509,7 +531,9 @@ class PipelineAdapter:
 
         if "BTCUSDT" not in snapshots:
             snapshots["BTCUSDT"] = (
-                self.services.market_data.get_market_snapshot("BTCUSDT")
+                self.services.market_data.get_market_snapshot(
+                    "BTCUSDT"
+                )
             )
 
         return {
@@ -520,18 +544,23 @@ class PipelineAdapter:
             }
         }
 
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
     # STAGE 2: SELECT COINS
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
 
     def select_coins(self, context: dict) -> dict:
+
         market = context.get("market_data")
 
         if not isinstance(market, dict):
-            raise PipelineAdapterError("market_data is unavailable.")
+            raise PipelineAdapterError(
+                "market_data is unavailable."
+            )
 
-        result = self.services.coin_selector.select_market_candidates(
-            max_candidates=self.services.max_candidates
+        result = (
+            self.services.coin_selector.select_market_candidates(
+                max_candidates=self.services.max_candidates
+            )
         )
 
         candidates = extract_collection(
@@ -549,13 +578,16 @@ class PipelineAdapter:
             except PipelineAdapterError:
                 continue
 
-        return {"selected_candidates": accepted}
+        return {
+            "selected_candidates": accepted
+        }
 
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
     # STAGE 3: FILTER MARKET
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
 
     def filter_market(self, context: dict) -> dict:
+
         candidates = require_list(
             context.get("selected_candidates"),
             "selected_candidates",
@@ -564,12 +596,19 @@ class PipelineAdapter:
         market = context.get("market_data")
 
         if not isinstance(market, dict):
-            raise PipelineAdapterError("market_data is unavailable.")
+            raise PipelineAdapterError(
+                "market_data is unavailable."
+            )
 
-        snapshots = market.get("snapshots_by_symbol", {})
+        snapshots = market.get(
+            "snapshots_by_symbol",
+            {},
+        )
 
         if not isinstance(snapshots, Mapping):
-            raise PipelineAdapterError("Invalid snapshot mapping.")
+            raise PipelineAdapterError(
+                "Invalid snapshot mapping."
+            )
 
         result = self.services.market_filter.filter_candidates(
             candidates,
@@ -591,22 +630,31 @@ class PipelineAdapter:
             except PipelineAdapterError:
                 continue
 
-        return {"filtered_candidates": safe_candidates}
+        return {
+            "filtered_candidates": safe_candidates
+        }
 
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
     # STAGE 4: ANALYZE BTC
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
 
     def analyze_btc(self, context: dict) -> dict:
+
         market = context.get("market_data")
 
         if not isinstance(market, dict):
-            raise PipelineAdapterError("market_data is unavailable.")
+            raise PipelineAdapterError(
+                "market_data is unavailable."
+            )
 
-        candles = market.get("btc_candles_by_timeframe")
+        candles = market.get(
+            "btc_candles_by_timeframe"
+        )
 
         if not isinstance(candles, Mapping):
-            raise PipelineAdapterError("BTC timeframe data is invalid.")
+            raise PipelineAdapterError(
+                "BTC timeframe data is invalid."
+            )
 
         for timeframe in self.services.btc_timeframes:
             if timeframe not in candles or not candles[timeframe]:
@@ -614,7 +662,9 @@ class PipelineAdapter:
                     f"BTC candles missing for {timeframe}"
                 )
 
-        result = self.services.btc_regime_engine.analyze(candles)
+        result = self.services.btc_regime_engine.analyze(
+            candles
+        )
 
         if result is None:
             raise PipelineAdapterError(
@@ -637,13 +687,16 @@ class PipelineAdapter:
                 "BTC regime does not allow new longs.",
             )
 
-        return {"btc_regime": result}
+        return {
+            "btc_regime": result
+        }
 
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
     # STAGE 5: ANALYZE CANDIDATES
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
 
     def analyze_candidates(self, context: dict) -> dict:
+
         candidates = require_list(
             context.get("filtered_candidates"),
             "filtered_candidates",
@@ -652,24 +705,49 @@ class PipelineAdapter:
         market = context.get("market_data")
 
         if not isinstance(market, dict):
-            raise PipelineAdapterError("market_data is unavailable.")
+            raise PipelineAdapterError(
+                "market_data is unavailable."
+            )
 
-        snapshots = market.get("snapshots_by_symbol", {})
+        snapshots = market.get(
+            "snapshots_by_symbol",
+            {},
+        )
 
         if not isinstance(snapshots, Mapping):
-            raise PipelineAdapterError("Invalid snapshots mapping.")
+            raise PipelineAdapterError(
+                "Invalid snapshots mapping."
+            )
 
         results = []
 
+        fundamental_builder = require_callable_result(
+            self.services.fundamental_data_builder,
+            "fundamental_data_builder",
+        )
+
         for candidate in candidates:
+
             symbol = require_symbol(candidate)
-            snapshot = self._get_snapshot(symbol, snapshots)
+
+            snapshot = self._get_snapshot(
+                symbol,
+                snapshots,
+            )
 
             timeframe_results = {}
 
             for timeframe in self.services.analysis_timeframes:
-                candles = self._get_candles(symbol, timeframe)
-                price = self._current_price(snapshot, candles)
+
+                candles = self._get_candles(
+                    symbol,
+                    timeframe,
+                )
+
+                price = self._current_price(
+                    snapshot,
+                    candles,
+                )
 
                 technical = self.services.technical_engine.analyze(
                     candles,
@@ -690,7 +768,9 @@ class PipelineAdapter:
                 )
 
                 orderbook_snapshot = (
-                    self.services.orderbook_engine.get_order_book(symbol)
+                    self.services.orderbook_engine.get_order_book(
+                        symbol
+                    )
                 )
 
                 if orderbook_snapshot is None:
@@ -708,11 +788,6 @@ class PipelineAdapter:
                     orderbook_snapshot,
                     symbol=symbol,
                     reference_price=price,
-                )
-
-                fundamental_builder = require_callable_result(
-                    self.services.fundamental_data_builder,
-                    "fundamental_data_builder",
                 )
 
                 fundamental_data = fundamental_builder(
@@ -753,13 +828,16 @@ class PipelineAdapter:
                 "timeframes": timeframe_results,
             })
 
-        return {"analysis_results": results}
+        return {
+            "analysis_results": results
+        }
 
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
     # STAGE 6: BUILD ENTRIES
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
 
     def build_entries(self, context: dict) -> dict:
+
         analyses = require_list(
             context.get("analysis_results"),
             "analysis_results",
@@ -768,6 +846,7 @@ class PipelineAdapter:
         entry_plans = []
 
         for item in analyses:
+
             timeframes = item.get("timeframes")
 
             if not isinstance(timeframes, Mapping):
@@ -776,6 +855,7 @@ class PipelineAdapter:
                 )
 
             for timeframe, analysis in timeframes.items():
+
                 plan = self.services.entry_engine.analyze(
                     symbol=analysis["symbol"],
                     candles=analysis["candles"],
@@ -788,8 +868,16 @@ class PipelineAdapter:
                 if plan is None:
                     continue
 
-                valid = read_value(plan, ("valid",), False)
-                entry_price = read_value(plan, ("entry_price",))
+                valid = read_value(
+                    plan,
+                    ("valid",),
+                    False,
+                )
+
+                entry_price = read_value(
+                    plan,
+                    ("entry_price",),
+                )
 
                 if valid is not True:
                     continue
@@ -809,13 +897,16 @@ class PipelineAdapter:
                     "entry_plan": plan,
                 })
 
-        return {"entry_plans": entry_plans}
+        return {
+            "entry_plans": entry_plans
+        }
 
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
     # STAGE 7: CALCULATE RISK
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
 
     def calculate_risk(self, context: dict) -> dict:
+
         entries = require_list(
             context.get("entry_plans"),
             "entry_plans",
@@ -840,6 +931,7 @@ class PipelineAdapter:
         risk_results = []
 
         for item in entries:
+
             signal_input = risk_builder(
                 entry_plan=item["entry_plan"],
                 analysis=item["analysis"],
@@ -861,19 +953,29 @@ class PipelineAdapter:
             if risk_result is None:
                 continue
 
+            # Explicit risk rejection must never reach validation.
+            if read_value(
+                risk_result,
+                ("approved",),
+            ) is not True:
+                continue
+
             risk_results.append({
                 **item,
                 "risk_input": signal_input,
                 "risk_result": risk_result,
             })
 
-        return {"risk_results": risk_results}
+        return {
+            "risk_results": risk_results
+        }
 
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
     # STAGE 8: SCORE AND VALIDATE
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
 
     def validate_signals(self, context: dict) -> dict:
+
         risk_items = require_list(
             context.get("risk_results"),
             "risk_results",
@@ -882,7 +984,9 @@ class PipelineAdapter:
         btc_regime = context.get("btc_regime")
 
         if btc_regime is None:
-            raise PipelineAdapterError("BTC regime is unavailable.")
+            raise PipelineAdapterError(
+                "BTC regime is unavailable."
+            )
 
         score_builder = require_callable_result(
             self.services.layer_score_builder,
@@ -901,9 +1005,27 @@ class PipelineAdapter:
 
         validated = []
 
+        required_layers = {
+            "btc_regime",
+            "technical_structure",
+            "volume_momentum",
+            "liquidity_orderflow",
+            "entry_quality",
+            "risk_reward",
+            "fundamental",
+        }
+
         for item in risk_items:
-            analysis = item["analysis"]
+
             risk_result = item["risk_result"]
+
+            if read_value(
+                risk_result,
+                ("approved",),
+            ) is not True:
+                continue
+
+            analysis = item["analysis"]
             entry_plan = item["entry_plan"]
 
             layer_scores = score_builder(
@@ -917,16 +1039,6 @@ class PipelineAdapter:
                     "layer_score_builder must return a dict."
                 )
 
-            required_layers = {
-                "btc_regime",
-                "technical_structure",
-                "volume_momentum",
-                "liquidity_orderflow",
-                "entry_quality",
-                "risk_reward",
-                "fundamental",
-            }
-
             if set(layer_scores) != required_layers:
                 raise PipelineAdapterError(
                     "Scoring layers must contain exactly the seven "
@@ -934,6 +1046,7 @@ class PipelineAdapter:
                 )
 
             for name, value in layer_scores.items():
+
                 if (
                     isinstance(value, bool)
                     or not isinstance(value, (int, float))
@@ -961,20 +1074,29 @@ class PipelineAdapter:
                     "validation_candidate_builder returned None."
                 )
 
-            validation_result = self.services.signal_validator.validate(
-                candidate=validation_candidate,
-                market=analysis["snapshot"],
-                btc_regime=btc_regime,
-                scoring=scoring,
-                entry_plan=entry_plan,
-                risk_result=risk_result,
-                liquidity=analysis["liquidity"],
-                technical=analysis["technical"],
-                structure=analysis["structure"],
-                volume=analysis["volume"],
+            validation_result = (
+                self.services.signal_validator.validate(
+                    candidate=validation_candidate,
+                    market=analysis["snapshot"],
+                    btc_regime=btc_regime,
+                    scoring=scoring,
+                    entry_plan=entry_plan,
+                    risk_result=risk_result,
+                    liquidity=analysis["liquidity"],
+                    technical=analysis["technical"],
+                    structure=analysis["structure"],
+                    volume=analysis["volume"],
+                )
             )
 
             if validation_result is None:
+                continue
+
+            # Approval is mandatory independently of callback.
+            if read_value(
+                validation_result,
+                ("approved",),
+            ) is not True:
                 continue
 
             if validation_checker(validation_result) is not True:
@@ -988,13 +1110,16 @@ class PipelineAdapter:
                 "validation_result": validation_result,
             })
 
-        return {"validated_signals": validated}
+        return {
+            "validated_signals": validated
+        }
 
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
     # STAGE 9: RANK SIGNALS
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
 
     def rank_signals(self, context: dict) -> dict:
+
         validated = require_list(
             context.get("validated_signals"),
             "validated_signals",
@@ -1009,6 +1134,41 @@ class PipelineAdapter:
         seen_candidates = set()
 
         for item in validated:
+
+            if not isinstance(item, Mapping):
+                continue
+
+            validation_result = item.get(
+                "validation_result"
+            )
+
+            if read_value(
+                validation_result,
+                ("approved",),
+            ) is not True:
+                continue
+
+            risk_result = item.get("risk_result")
+            scoring = item.get("scoring")
+            entry_plan = item.get("entry_plan")
+            analysis = item.get("analysis")
+
+            if not isinstance(analysis, Mapping):
+                continue
+
+            liquidity = analysis.get("liquidity")
+
+            if any(
+                value is None
+                for value in (
+                    risk_result,
+                    scoring,
+                    entry_plan,
+                    liquidity,
+                )
+            ):
+                continue
+
             candidate = candidate_builder(
                 item=item,
                 context=context,
@@ -1024,24 +1184,45 @@ class PipelineAdapter:
             except PipelineAdapterError:
                 continue
 
-            # BUY must be explicit before ranking.
             if not candidate_is_buy(candidate):
                 continue
 
-            # The validation result must explicitly approve the candidate.
-            if not candidate_is_validated(candidate):
-                continue
-
-            # Duplicate candidates must not enter the ranker.
             if symbol in seen_candidates:
                 continue
 
-            seen_candidates.add(symbol)
+            # Carry authoritative outputs from previous stages.
+            # Builder-specific fields are preserved.
+            ranking_candidate = dict(candidate)
 
-            ranking_candidates.append(dict(candidate))
+            ranking_candidate.update({
+                "symbol": symbol,
+                "direction": "BUY",
+                "validation": validation_result,
+                "scoring": scoring,
+                "risk_result": risk_result,
+                "entry_plan": entry_plan,
+                "liquidity": liquidity,
+            })
+
+            if not candidate_is_validated(
+                ranking_candidate
+            ):
+                continue
+
+            if not candidate_is_risk_approved(
+                ranking_candidate
+            ):
+                continue
+
+            seen_candidates.add(symbol)
+            ranking_candidates.append(
+                ranking_candidate
+            )
 
         if not ranking_candidates:
-            return {"ranked_signals": []}
+            return {
+                "ranked_signals": []
+            }
 
         result = self.services.signal_ranker.rank(
             ranking_candidates,
@@ -1057,20 +1238,18 @@ class PipelineAdapter:
         seen_ranked = set()
 
         for signal in ranked:
+
             try:
                 symbol = require_symbol(signal)
             except PipelineAdapterError:
                 continue
 
-            # RankedSignal uses classification, not signal_type.
-            classification = ranked_classification(signal)
+            classification = ranked_classification(
+                signal
+            )
 
             if classification not in APPROVED_SIGNAL_TYPES:
                 continue
-
-            # Direction is intentionally not checked here:
-            # RankedSignal does not expose direction/side.
-            # BUY was explicitly enforced before ranking.
 
             if symbol in seen_ranked:
                 continue
@@ -1081,13 +1260,16 @@ class PipelineAdapter:
             if len(safe_ranked) >= self.services.max_signals:
                 break
 
-        return {"ranked_signals": safe_ranked}
+        return {
+            "ranked_signals": safe_ranked
+        }
 
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
     # PUBLIC HANDLER FACTORY
-    # -----------------------------------------------------------------
+    # ---------------------------------------------------------------
 
     def build_stage_handlers(self) -> dict[str, Callable]:
+
         handlers = {
             "fetch_market": self.fetch_market,
             "select_coins": self.select_coins,
@@ -1112,13 +1294,6 @@ def build_stage_handlers(
     services: PipelineServices,
     logger: Any = None,
 ) -> dict[str, Callable]:
-    """
-    Public factory used by the application composition root.
-
-    Example:
-        handlers = build_stage_handlers(services)
-        scanner = Scanner(stage_handlers=handlers)
-    """
 
     adapter = PipelineAdapter(
         services=services,
@@ -1132,22 +1307,19 @@ def build_stage_handlers(
 # CHANGE LOG
 # ---------------------------------------------------------------------
 
-# Version 1.0.1
-# 1. Fixed RankingResult.ranked_signals extraction.
-# 2. Uses RankedSignal.classification for classification checks.
-# 3. Requires explicit BUY direction before ranking.
-# 4. Requires validation.approved is True before ranking.
-# 5. Removed invalid post-ranking direction/signal_type checks.
-# 6. Added duplicate protection before and after ranking.
-# 7. Added strict max_signals integer validation.
-# 8. Preserved the original nine-stage architecture and engine calls.
-#
-# Dependencies:
-# - Existing project engines supplied through PipelineServices.
-# - Existing project-specific builders and validators.
-# - signal_ranker.py exposing RankingResult.ranked_signals.
+# Version 1.0.2
+# 1. Fixed ranking candidate integration.
+# 2. Carries validation_result as validation.
+# 3. Carries scoring, risk_result, entry_plan and liquidity.
+# 4. Requires risk_result.approved is True.
+# 5. Requires validation_result.approved is True.
+# 6. Preserves explicit BUY direction before ranking.
+# 7. Extracts RankingResult.ranked_signals.
+# 8. Uses RankedSignal.classification.
+# 9. Preserves duplicate protection and maximum three signals.
+# 10. Preserves the nine-stage pipeline.
 #
 # Test Status:
-# - Static review: performed.
-# - Automated tests: not run in this response.
-# - Full project integration: not verified.
+# - Static code preparation: completed.
+# - Automated tests: NOT RUN.
+# - Full integration: NOT VERIFIED.
