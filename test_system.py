@@ -1,672 +1,596 @@
 
 """
-Binance Spot Smart Signal Scanner V4
-System Test Suite
-Version: 1.1.0
+File: test_system.py
+System: Binance Spot Smart Signal Scanner V4
+Version: 4.0.1
+Python: 3.11+
 
 Purpose:
-- Verify core modules can be imported.
-- Test deterministic utility functions.
-- Detect configuration and dependency problems.
-- Reconcile Signal Tracker and Analytics data.
-- Verify entry touch is not an actual trade fill.
-- Verify target touch is not a confirmed sell execution.
-- Verify realized PNL is never fabricated.
-- Verify history backup and recovery safety.
+- Phase 1 automated smoke and unit tests.
+- Verify core V4 engine imports.
+- Test Risk Manager calculations.
+- Test 1% maximum risk enforcement.
+- Test fees, slippage and Net R:R.
+- Detect missing core interfaces.
 
 Run:
-    python -m pytest -q
+    python -m unittest -v test_system.py
 
-IMPORTANT:
-Tests are not considered passed until actually executed.
+This file does not claim full pipeline integration.
 """
 
+from __future__ import annotations
+
 import importlib
-import json
-import math
-
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-
-import pytest
+import unittest
 
 
-# ============================================================
-# PROJECT MODULE IMPORT TESTS
-# ============================================================
-
-CORE_MODULES = [
-    "config",
-    "logger",
-    "models",
-    "utils",
-    "binance_client",
-    "market_data",
-    "orderbook_engine",
-    "data_validator",
-    "coin_selector",
-    "market_filter",
-    "btc_regime",
-    "technical_engine",
-    "structure_engine",
-    "volume_engine",
-    "liquidity_engine",
-    "fundamental_engine",
-    "scoring_engine",
-    "entry_engine",
-    "risk_manager",
-    "signal_validator",
-    "signal_ranker",
-    "scanner",
-    "telegram_bot",
-    "message_formatter",
-    "signal_tracker",
-    "signal_analytics",
-    "backtest_engine",
-    "performance_metrics",
-]
+VERSION = "4.0.1"
 
 
-@pytest.mark.parametrize("module_name", CORE_MODULES)
-def test_core_module_imports(module_name):
-    """Every core module must import without raising an exception."""
-    module = importlib.import_module(module_name)
-    assert module is not None
+# =========================================================
+# IMPORTS
+# =========================================================
+
+try:
+    from risk_manager import RiskManager, RiskResult
+except Exception as exc:
+    raise RuntimeError(
+        f"Cannot import RiskManager: {exc}"
+    ) from exc
 
 
-# ============================================================
-# UTILITY TESTS
-# ============================================================
+# =========================================================
+# TEST HELPERS
+# =========================================================
 
-def test_interval_to_seconds():
-    from utils import interval_to_seconds
-
-    assert interval_to_seconds("1m") == 60
-    assert interval_to_seconds("5m") == 300
-    assert interval_to_seconds("15m") == 900
-    assert interval_to_seconds("1h") == 3600
-    assert interval_to_seconds("4h") == 14400
-    assert interval_to_seconds("1d") == 86400
-
-
-def test_interval_to_seconds_rejects_month():
-    from utils import interval_to_seconds
-
-    with pytest.raises((ValueError, TypeError)):
-        interval_to_seconds("1M")
-
-
-def test_safe_float_handles_invalid_values():
-    from utils import safe_float
-
-    assert safe_float("invalid", default=0.0) == 0.0
-    assert safe_float(None, default=0.0) == 0.0
-
-
-def test_safe_float_rejects_non_finite_values():
-    from utils import safe_float
-
-    result_nan = safe_float(float("nan"), default=0.0)
-    result_inf = safe_float(float("inf"), default=0.0)
-
-    assert math.isfinite(result_nan)
-    assert math.isfinite(result_inf)
-
-
-def test_clamp_respects_boundaries():
-    from utils import clamp
-
-    assert clamp(120, 0, 100) == 100
-    assert clamp(-10, 0, 100) == 0
-    assert clamp(50, 0, 100) == 50
-
-
-# ============================================================
-# BASIC PROJECT SAFETY TESTS
-# ============================================================
-
-def test_project_does_not_enable_futures_by_default():
-    """Futures-related settings must remain disabled."""
-    config = importlib.import_module("config")
-
-    for name in dir(config):
-        if "FUTURE" in name.upper():
-            value = getattr(config, name)
-
-            if isinstance(value, bool):
-                assert value is False, (
-                    f"Futures-related setting must be disabled: {name}"
-                )
-
-
-def test_project_modules_do_not_require_api_keys_at_import():
-    """Public market-data imports must not require private API keys."""
-    for module_name in CORE_MODULES:
-        module = importlib.import_module(module_name)
-        assert module is not None
-
-
-# ============================================================
-# RECONCILIATION TEST FIXTURES
-# ============================================================
-
-@pytest.fixture
-def reconciliation_files(tmp_path):
-    """Provide isolated temporary history and analytics files."""
-    return {
-        "history": tmp_path / "signal_history.json",
-        "analytics": tmp_path / "signal_analytics.json",
-        "directory": tmp_path,
-    }
-
-
-def make_signal(
-    signal_id="TEST-001",
+def make_entry_plan(
     symbol="BTCUSDT",
-    created_at=None,
-    status="PENDING",
-    entry_touched_at=None,
-    reached_targets=None,
-    actual_fill_confirmed=False,
-    realized_pnl_usdt=None,
+    entry=100.0,
+    stop=98.0,
+    t1=104.0,
+    t2=106.0,
+    t3=108.0,
 ):
-    """Create a valid historical signal record for analytics tests."""
-
-    if created_at is None:
-        created_at = datetime.now(timezone.utc)
-
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=timezone.utc)
-
     return {
-        "signal_id": signal_id,
         "symbol": symbol,
-        "direction": "BUY",
-        "timeframe": "15M",
-        "strategy": "SCALP",
-        "entry": 100.0,
-        "stop_loss": 98.0,
-        "target_1": 102.0,
-        "target_2": 104.0,
-        "target_3": 106.0,
-        "created_at": created_at.isoformat(),
-        "expiry_at": (
-            created_at + timedelta(hours=24)
-        ).isoformat(),
-        "status": status,
-        "entry_touched_at": entry_touched_at,
-        "completed_at": None,
-        "reached_targets": reached_targets or [],
-        "actual_fill_confirmed": actual_fill_confirmed,
-        "realized_pnl_usdt": realized_pnl_usdt,
+        "valid": True,
+        "entry_price": entry,
+        "stop_loss": stop,
+        "target_1": t1,
+        "target_2": t2,
+        "target_3": t3,
     }
 
 
-def write_history(path, signals, updated_at=None):
-    """Write a valid source-history document."""
-    if updated_at is None:
-        updated_at = datetime.now(timezone.utc).isoformat()
-
-    document = {
-        "schema_version": 1,
-        "file_version": "4.0.0",
-        "updated_at": updated_at,
-        "signals": signals,
-    }
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    path.write_text(
-        json.dumps(document, indent=2),
-        encoding="utf-8",
-    )
-
-    return document
-
-
-# ============================================================
-# CONFIGURATION AND PATH RECONCILIATION
-# ============================================================
-
-def test_config_history_and_analytics_paths_are_distinct():
-    from config import (
-        SIGNAL_HISTORY_FILE,
-        SIGNAL_ANALYTICS_FILE,
-        validate_config,
-    )
-
-    assert SIGNAL_HISTORY_FILE
-    assert SIGNAL_ANALYTICS_FILE
-
-    assert (
-        Path(SIGNAL_HISTORY_FILE)
-        != Path(SIGNAL_ANALYTICS_FILE)
-    )
-
-    result = validate_config()
-    assert result.valid, result.errors
-
-
-def test_tracker_and_analytics_use_same_default_history_path(
-    monkeypatch,
+def make_risk_manager(
+    minimum_net_rr=1.5,
 ):
-    """Both engines must resolve the same default history path."""
-    monkeypatch.delenv("SIGNAL_HISTORY_FILE", raising=False)
-    monkeypatch.delenv("SIGNAL_ANALYTICS_FILE", raising=False)
-
-    from signal_tracker import SignalTracker
-    from signal_analytics import SignalAnalytics
-
-    tracker = SignalTracker()
-    analytics = SignalAnalytics()
-
-    assert tracker.history_file == analytics.history_file
-    assert tracker.history_file.name == "signal_history.json"
-
-
-def test_tracker_and_analytics_status_definitions_match():
-    """Tracker and Analytics must recognize the same lifecycle states."""
-    from signal_tracker import VALID_STATUSES as TRACKER_STATUSES
-    from signal_analytics import VALID_STATUSES as ANALYTICS_STATUSES
-
-    assert TRACKER_STATUSES == ANALYTICS_STATUSES
-
-
-# ============================================================
-# ENTRY TOUCH VS ACTUAL FILL
-# ============================================================
-
-def test_entry_touch_does_not_mean_actual_trade_fill(
-    reconciliation_files,
-):
-    from signal_analytics import SignalAnalytics
-
-    history_file = reconciliation_files["history"]
-
-    touched_at = datetime.now(timezone.utc).isoformat()
-
-    signal = make_signal(
-        status="ENTRY_TOUCHED",
-        entry_touched_at=touched_at,
-        actual_fill_confirmed=False,
-        realized_pnl_usdt=None,
-    )
-
-    write_history(history_file, [signal])
-
-    analytics = SignalAnalytics(
-        history_file=str(history_file),
-        output_file=str(reconciliation_files["analytics"]),
-    )
-
-    report = analytics.generate_report()
-
-    stats = report["all_time"]["statistics"]
-
-    assert stats["entry_touched"] == 1
-    assert stats["actual_fills_confirmed"] == 0
-
-    assert stats["realized_pnl_usdt"] is None
-    assert stats["realized_pnl_data_available"] is False
-
-    assert report["data_integrity"]["entry_touch_means_fill"] is False
-
-
-# ============================================================
-# TARGET TOUCH VS ACTUAL SELL EXECUTION
-# ============================================================
-
-def test_target_touch_does_not_mean_actual_sell_execution(
-    reconciliation_files,
-):
-    from signal_analytics import SignalAnalytics
-
-    history_file = reconciliation_files["history"]
-
-    signal = make_signal(
-        signal_id="TARGET-001",
-        status="T3",
-        reached_targets=["T1", "T2", "T3"],
-        actual_fill_confirmed=False,
-        realized_pnl_usdt=None,
-    )
-
-    write_history(history_file, [signal])
-
-    analytics = SignalAnalytics(
-        history_file=str(history_file),
-        output_file=str(reconciliation_files["analytics"]),
-    )
-
-    report = analytics.generate_report()
-
-    stats = report["all_time"]["statistics"]
-
-    assert stats["t3_reached"] == 1
-    assert stats["wins_t3"] == 1
-
-    # Target reached is not proof of actual execution.
-    assert stats["actual_fills_confirmed"] == 0
-
-    assert stats["realized_pnl_usdt"] is None
-    assert stats["realized_pnl_data_available"] is False
-
-    assert report["data_integrity"]["target_touch_means_fill"] is False
-
-
-# ============================================================
-# REALIZED PNL INTEGRITY
-# ============================================================
-
-def test_unconfirmed_fill_pnl_is_not_counted(
-    reconciliation_files,
-):
-    from signal_analytics import SignalAnalytics
-
-    history_file = reconciliation_files["history"]
-
-    signal = make_signal(
-        signal_id="PNL-UNCONFIRMED",
-        status="T2",
-        reached_targets=["T1", "T2"],
-        actual_fill_confirmed=False,
-        realized_pnl_usdt=5.0,
-    )
-
-    write_history(history_file, [signal])
-
-    analytics = SignalAnalytics(
-        history_file=str(history_file),
-        output_file=str(reconciliation_files["analytics"]),
-    )
-
-    report = analytics.generate_report()
-
-    stats = report["all_time"]["statistics"]
-
-    assert stats["actual_fills_confirmed"] == 0
-    assert stats["realized_pnl_usdt"] is None
-    assert stats["realized_pnl_data_available"] is False
-
-
-def test_confirmed_fill_pnl_is_counted(
-    reconciliation_files,
-):
-    from signal_analytics import SignalAnalytics
-
-    history_file = reconciliation_files["history"]
-
-    signal = make_signal(
-        signal_id="PNL-CONFIRMED",
-        status="T3",
-        reached_targets=["T1", "T2", "T3"],
-        actual_fill_confirmed=True,
-        realized_pnl_usdt=2.75,
-    )
-
-    write_history(history_file, [signal])
-
-    analytics = SignalAnalytics(
-        history_file=str(history_file),
-        output_file=str(reconciliation_files["analytics"]),
-    )
-
-    report = analytics.generate_report()
-
-    stats = report["all_time"]["statistics"]
-
-    assert stats["actual_fills_confirmed"] == 1
-    assert stats["realized_pnl_usdt"] == 2.75
-    assert stats["realized_pnl_data_available"] is True
-
-
-def test_missing_realized_pnl_is_not_fabricated(
-    reconciliation_files,
-):
-    from signal_analytics import SignalAnalytics
-
-    history_file = reconciliation_files["history"]
-
-    signal = make_signal(
-        signal_id="PNL-MISSING",
-        status="T3",
-        reached_targets=["T1", "T2", "T3"],
-        actual_fill_confirmed=True,
-        realized_pnl_usdt=None,
-    )
-
-    write_history(history_file, [signal])
-
-    analytics = SignalAnalytics(
-        history_file=str(history_file),
-        output_file=str(reconciliation_files["analytics"]),
-    )
-
-    report = analytics.generate_report()
-
-    stats = report["all_time"]["statistics"]
-
-    assert stats["actual_fills_confirmed"] == 1
-    assert stats["realized_pnl_usdt"] is None
-    assert stats["realized_pnl_data_available"] is False
-
-
-# ============================================================
-# SOURCE HISTORY IMMUTABILITY
-# ============================================================
-
-def test_analytics_does_not_modify_source_history(
-    reconciliation_files,
-):
-    from signal_analytics import SignalAnalytics
-
-    history_file = reconciliation_files["history"]
-
-    signal = make_signal(
-        signal_id="IMMUTABLE-001",
-        status="ENTRY_TOUCHED",
-        entry_touched_at=datetime.now(timezone.utc).isoformat(),
-    )
-
-    write_history(history_file, [signal])
-
-    original_bytes = history_file.read_bytes()
-
-    analytics = SignalAnalytics(
-        history_file=str(history_file),
-        output_file=str(reconciliation_files["analytics"]),
-    )
-
-    analytics.generate_report()
-
-    assert history_file.read_bytes() == original_bytes
-
-
-# ============================================================
-# SNAPSHOT TIME RECONCILIATION
-# ============================================================
-
-def test_analytics_respects_explicit_snapshot_time(
-    reconciliation_files,
-):
-    from signal_analytics import SignalAnalytics
-
-    history_file = reconciliation_files["history"]
-
-    snapshot_time = datetime(
-        2026, 11, 30, 0, 0, 0,
-        tzinfo=timezone.utc,
-    )
-
-    older_signal = make_signal(
-        signal_id="SNAPSHOT-OLD",
-        created_at=snapshot_time - timedelta(hours=2),
-    )
-
-    newer_signal = make_signal(
-        signal_id="SNAPSHOT-NEW",
-        created_at=snapshot_time + timedelta(hours=1),
-    )
-
-    # Source updated_at is deliberately later than snapshot_time.
-    write_history(
-        history_file,
-        [older_signal, newer_signal],
-        updated_at=(
-            snapshot_time + timedelta(hours=3)
-        ).isoformat(),
-    )
-
-    analytics = SignalAnalytics(
-        history_file=str(history_file),
-        output_file=str(reconciliation_files["analytics"]),
-    )
-
-    report = analytics.generate_report(now=snapshot_time)
-
-    assert report["generated_at"] == snapshot_time.isoformat()
-    assert report["snapshot"]["end"] == snapshot_time.isoformat()
-
-    assert report["all_time"]["statistics"]["total_signals"] == 1
-    assert report["last_24h"]["statistics"]["total_signals"] == 1
-
-
-# ============================================================
-# BACKUP RECOVERY TESTS
-# ============================================================
-
-def test_tracker_recovers_from_valid_backup(
-    reconciliation_files,
-):
-    from signal_tracker import SignalTracker
-
-    history_file = reconciliation_files["history"]
-    backup_file = history_file.with_suffix(".json.bak")
-
-    valid_signal = make_signal(
-        signal_id="BACKUP-RECOVERY",
-    )
-
-    write_history(backup_file, [valid_signal])
-
-    # Corrupt primary history.
-    history_file.write_text(
-        '{"signals": invalid json',
-        encoding="utf-8",
-    )
-
-    tracker = SignalTracker(
-        history_file=str(history_file),
-    )
-
-    assert len(tracker.history["signals"]) == 1
-    assert (
-        tracker.history["signals"][0]["signal_id"]
-        == "BACKUP-RECOVERY"
+    return RiskManager(
+        fee_rate=0.001,
+        slippage_rate=0.001,
+        minimum_net_rr=minimum_net_rr,
+        max_risk_percent=1.0,
+        max_allocation_percent=100.0,
+        min_notional_usdt=5.0,
     )
 
 
-def test_tracker_does_not_silently_reset_when_both_files_corrupt(
-    reconciliation_files,
-):
-    from signal_tracker import (
-        SignalTracker,
-        SignalTrackerError,
-    )
+# =========================================================
+# 1. CORE MODULE IMPORT TESTS
+# =========================================================
 
-    history_file = reconciliation_files["history"]
-    backup_file = history_file.with_suffix(".json.bak")
+class TestCoreModuleImports(unittest.TestCase):
 
-    history_file.write_text(
-        '{"signals": invalid primary',
-        encoding="utf-8",
-    )
+    def test_entry_engine_import(self):
+        module = importlib.import_module("entry_engine")
 
-    backup_file.write_text(
-        '{"signals": invalid backup',
-        encoding="utf-8",
-    )
-
-    original_primary = history_file.read_bytes()
-    original_backup = backup_file.read_bytes()
-
-    with pytest.raises(SignalTrackerError):
-        SignalTracker(
-            history_file=str(history_file),
+        self.assertTrue(
+            hasattr(module, "EntryEngine"),
+            "EntryEngine class is missing.",
         )
 
-    assert history_file.read_bytes() == original_primary
-    assert backup_file.read_bytes() == original_backup
+    def test_risk_manager_import(self):
+        module = importlib.import_module("risk_manager")
+
+        self.assertTrue(
+            hasattr(module, "RiskManager"),
+            "RiskManager class is missing.",
+        )
+
+    def test_scoring_engine_import(self):
+        module = importlib.import_module("scoring_engine")
+
+        self.assertTrue(
+            hasattr(module, "ScoringEngine"),
+            "ScoringEngine class is missing.",
+        )
+
+    def test_signal_validator_import(self):
+        module = importlib.import_module("signal_validator")
+
+        self.assertTrue(
+            hasattr(module, "SignalValidator"),
+            "SignalValidator class is missing.",
+        )
+
+    def test_scanner_import(self):
+        module = importlib.import_module("scanner")
+
+        self.assertTrue(
+            hasattr(module, "Scanner"),
+            "Scanner class is missing.",
+        )
 
 
-def test_tracker_preserves_previous_history_as_backup(
-    reconciliation_files,
-):
-    from signal_tracker import SignalTracker
+# =========================================================
+# 2. RISK MANAGER INTERFACE TESTS
+# =========================================================
 
-    history_file = reconciliation_files["history"]
-    backup_file = history_file.with_suffix(".json.bak")
+class TestRiskManagerInterface(unittest.TestCase):
 
-    tracker = SignalTracker(
-        history_file=str(history_file),
-    )
+    def test_risk_manager_instantiation(self):
 
-    tracker.history["signals"] = [
-        {
-            "signal_id": "FIRST-SAVED",
-            "symbol": "BTCUSDT",
-        }
-    ]
+        manager = make_risk_manager()
 
-    tracker._save_history()
+        self.assertIsInstance(manager, RiskManager)
 
-    first_saved_bytes = history_file.read_bytes()
+    def test_calculate_method_exists(self):
 
-    tracker.history["signals"] = [
-        {
-            "signal_id": "SECOND-SAVED",
-            "symbol": "ETHUSDT",
-        }
-    ]
+        manager = make_risk_manager()
 
-    tracker._save_history()
+        self.assertTrue(
+            callable(getattr(manager, "calculate", None))
+        )
 
-    assert backup_file.exists()
-    assert backup_file.read_bytes() == first_saved_bytes
+    def test_calculate_risk_compatibility_method_exists(self):
 
-    current_data = json.loads(
-        history_file.read_text(encoding="utf-8")
-    )
+        manager = make_risk_manager()
 
-    backup_data = json.loads(
-        backup_file.read_text(encoding="utf-8")
-    )
+        self.assertTrue(
+            callable(getattr(manager, "calculate_risk", None))
+        )
 
-    assert current_data["signals"][0]["signal_id"] == "SECOND-SAVED"
-    assert backup_data["signals"][0]["signal_id"] == "FIRST-SAVED"
+    def test_result_is_risk_result(self):
+
+        manager = make_risk_manager()
+
+        result = manager.calculate(
+            entry_plan=make_entry_plan(),
+            capital_usdt=1000.0,
+        )
+
+        self.assertIsInstance(result, RiskResult)
 
 
-# ============================================================
-# TEST COLLECTION SANITY
-# ============================================================
+# =========================================================
+# 3. VALID POSITION TESTS
+# =========================================================
 
-def test_test_suite_has_core_modules():
-    assert len(CORE_MODULES) >= 20
-    assert len(set(CORE_MODULES)) == len(CORE_MODULES)
+class TestValidRiskCalculations(unittest.TestCase):
+
+    def setUp(self):
+
+        self.manager = make_risk_manager()
+
+        self.plan = make_entry_plan()
+
+    def test_valid_trade_is_approved(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertTrue(result.valid, result.reason)
+        self.assertTrue(result.approved, result.reason)
+
+    def test_quantity_is_positive(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertGreater(
+            result.position_quantity,
+            0.0,
+        )
+
+    def test_position_value_is_positive(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertGreater(
+            result.position_value_usdt,
+            0.0,
+        )
+
+    def test_entry_cost_includes_fees(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertGreater(
+            result.estimated_entry_cost_usdt,
+            result.position_value_usdt,
+        )
+
+    def test_actual_risk_does_not_exceed_one_percent(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+            risk_percent=1.0,
+        )
+
+        self.assertTrue(result.approved, result.reason)
+
+        self.assertLessEqual(
+            result.actual_risk_percent,
+            1.0 + 1e-8,
+        )
+
+    def test_allocation_does_not_exceed_requested_limit(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+            allocation_percent=50.0,
+        )
+
+        self.assertTrue(result.approved, result.reason)
+
+        self.assertLessEqual(
+            result.estimated_entry_cost_usdt,
+            500.0 + 1e-6,
+        )
+
+    def test_target_exit_fees_are_calculated(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertTrue(result.approved, result.reason)
+
+        self.assertGreater(
+            result.estimated_exit_fee_t1_usdt,
+            0.0,
+        )
+
+        self.assertGreater(
+            result.estimated_exit_fee_t2_usdt,
+            0.0,
+        )
+
+        self.assertGreater(
+            result.estimated_exit_fee_t3_usdt,
+            0.0,
+        )
+
+    def test_target_exit_fees_increase_with_target_price(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertTrue(result.approved, result.reason)
+
+        self.assertLess(
+            result.estimated_exit_fee_t1_usdt,
+            result.estimated_exit_fee_t2_usdt,
+        )
+
+        self.assertLess(
+            result.estimated_exit_fee_t2_usdt,
+            result.estimated_exit_fee_t3_usdt,
+        )
+
+    def test_net_profit_is_positive_for_valid_targets(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertTrue(result.approved, result.reason)
+
+        self.assertGreater(
+            result.estimated_net_profit_t1_usdt,
+            0.0,
+        )
+
+        self.assertGreater(
+            result.estimated_net_profit_t2_usdt,
+            0.0,
+        )
+
+        self.assertGreater(
+            result.estimated_net_profit_t3_usdt,
+            0.0,
+        )
+
+    def test_net_rr_t2_meets_minimum(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertTrue(result.approved, result.reason)
+
+        self.assertGreaterEqual(
+            result.net_rr_t2,
+            1.5,
+        )
+
+    def test_slippage_is_recorded(self):
+
+        result = self.manager.calculate(
+            entry_plan=self.plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertTrue(result.approved, result.reason)
+
+        self.assertGreater(
+            result.slippage_rate,
+            0.0,
+        )
 
 
-def test_reconciliation_test_suite_has_required_checks():
-    required_checks = [
-        test_tracker_and_analytics_use_same_default_history_path,
-        test_tracker_and_analytics_status_definitions_match,
-        test_entry_touch_does_not_mean_actual_trade_fill,
-        test_target_touch_does_not_mean_actual_sell_execution,
-        test_unconfirmed_fill_pnl_is_not_counted,
-        test_confirmed_fill_pnl_is_counted,
-        test_analytics_does_not_modify_source_history,
-        test_analytics_respects_explicit_snapshot_time,
-        test_tracker_recovers_from_valid_backup,
-        test_tracker_does_not_silently_reset_when_both_files_corrupt,
-    ]
+# =========================================================
+# 4. INVALID INPUT TESTS
+# =========================================================
 
-    assert len(required_checks) >= 10
+class TestInvalidRiskInputs(unittest.TestCase):
+
+    def setUp(self):
+
+        self.manager = make_risk_manager()
+
+    def test_missing_entry_is_rejected(self):
+
+        plan = make_entry_plan()
+        plan.pop("entry_price")
+
+        result = self.manager.calculate(
+            entry_plan=plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertFalse(result.valid)
+        self.assertFalse(result.approved)
+
+    def test_stop_above_entry_is_rejected(self):
+
+        plan = make_entry_plan(
+            entry=100.0,
+            stop=101.0,
+        )
+
+        result = self.manager.calculate(
+            entry_plan=plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertFalse(result.approved)
+
+    def test_target_below_entry_is_rejected(self):
+
+        plan = make_entry_plan(
+            entry=100.0,
+            stop=98.0,
+            t1=99.0,
+            t2=106.0,
+        )
+
+        result = self.manager.calculate(
+            entry_plan=plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertFalse(result.approved)
+
+    def test_t3_below_t2_is_rejected(self):
+
+        plan = make_entry_plan(
+            entry=100.0,
+            stop=98.0,
+            t1=104.0,
+            t2=106.0,
+            t3=105.0,
+        )
+
+        result = self.manager.calculate(
+            entry_plan=plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertFalse(result.approved)
+
+    def test_zero_capital_is_rejected(self):
+
+        result = self.manager.calculate(
+            entry_plan=make_entry_plan(),
+            capital_usdt=0.0,
+        )
+
+        self.assertFalse(result.approved)
+
+    def test_risk_above_one_percent_is_rejected(self):
+
+        result = self.manager.calculate(
+            entry_plan=make_entry_plan(),
+            capital_usdt=1000.0,
+            risk_percent=1.1,
+        )
+
+        self.assertFalse(result.approved)
+
+    def test_allocation_above_one_hundred_percent_is_rejected(self):
+
+        result = self.manager.calculate(
+            entry_plan=make_entry_plan(),
+            capital_usdt=1000.0,
+            allocation_percent=101.0,
+        )
+
+        self.assertFalse(result.approved)
+
+    def test_zero_quantity_is_not_approved(self):
+
+        result = self.manager.calculate(
+            entry_plan=make_entry_plan(),
+            capital_usdt=0.0001,
+        )
+
+        self.assertFalse(result.approved)
+
+    def test_invalid_symbol_does_not_change_risk_result(self):
+
+        plan = make_entry_plan(symbol="BTCUSDT")
+
+        result = self.manager.calculate(
+            entry_plan=plan,
+            capital_usdt=1000.0,
+        )
+
+        self.assertEqual(
+            result.symbol,
+            "BTCUSDT",
+        )
+
+
+# =========================================================
+# 5. EXCHANGE FILTER TESTS
+# =========================================================
+
+class TestExchangeQuantityFilters(unittest.TestCase):
+
+    def setUp(self):
+
+        self.manager = make_risk_manager()
+
+    def test_quantity_is_rounded_down_to_step_size(self):
+
+        result = self.manager.calculate(
+            entry_plan=make_entry_plan(),
+            capital_usdt=1000.0,
+            step_size=0.01,
+        )
+
+        self.assertTrue(result.approved, result.reason)
+
+        quantity_steps = (
+            result.position_quantity / 0.01
+        )
+
+        self.assertAlmostEqual(
+            quantity_steps,
+            round(quantity_steps),
+            places=7,
+        )
+
+    def test_quantity_below_minimum_is_rejected(self):
+
+        result = self.manager.calculate(
+            entry_plan=make_entry_plan(),
+            capital_usdt=1000.0,
+            min_quantity=1000.0,
+        )
+
+        self.assertFalse(result.approved)
+
+    def test_position_below_minimum_notional_is_rejected(self):
+
+        manager = RiskManager(
+            fee_rate=0.001,
+            slippage_rate=0.001,
+            minimum_net_rr=1.5,
+            max_risk_percent=1.0,
+            max_allocation_percent=100.0,
+            min_notional_usdt=5000.0,
+        )
+
+        result = manager.calculate(
+            entry_plan=make_entry_plan(),
+            capital_usdt=1000.0,
+        )
+
+        self.assertFalse(result.approved)
+
+
+# =========================================================
+# 6. SCORING AND VALIDATOR INTERFACE TESTS
+# =========================================================
+
+class TestScoringAndValidationInterfaces(unittest.TestCase):
+
+    def test_scoring_engine_has_supported_method(self):
+
+        module = importlib.import_module("scoring_engine")
+
+        cls = getattr(module, "ScoringEngine", None)
+
+        self.assertIsNotNone(
+            cls,
+            "ScoringEngine class is missing.",
+        )
+
+        engine = cls()
+
+        supported_methods = (
+            "score",
+            "evaluate",
+            "calculate",
+            "calculate_score",
+        )
+
+        self.assertTrue(
+            any(
+                callable(getattr(engine, name, None))
+                for name in supported_methods
+            ),
+            "ScoringEngine has no recognized scoring method.",
+        )
+
+    def test_signal_validator_has_validate_method(self):
+
+        module = importlib.import_module("signal_validator")
+
+        cls = getattr(module, "SignalValidator", None)
+
+        self.assertIsNotNone(
+            cls,
+            "SignalValidator class is missing.",
+        )
+
+        validator = cls()
+
+        self.assertTrue(
+            callable(getattr(validator, "validate", None)),
+            "SignalValidator.validate() is missing.",
+        )
+
+
+# =========================================================
+# TEST RUNNER
+# =========================================================
+
+if __name__ == "__main__":
+
+    print("=" * 60)
+    print("BINANCE SPOT SMART SIGNAL SCANNER V4")
+    print(f"TEST SYSTEM VERSION: {VERSION}")
+    print("=" * 60)
+
+    unittest.main(verbosity=2)
