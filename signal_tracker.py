@@ -2,7 +2,7 @@
 """
 File: signal_tracker.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.0
+Version: 4.1.0
 
 Purpose:
 - Track Spot BUY signal lifecycle.
@@ -10,6 +10,7 @@ Purpose:
 - Track Stop Loss and T1/T2/T3 milestones.
 - Never claim that an entry touch is an actual trade fill.
 - Persist history safely using atomic JSON writes and backups.
+- Use canonical project paths for History storage.
 - No order execution. No Futures. No Margin.
 """
 
@@ -18,8 +19,8 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import os
 import shutil
+import os
 import threading
 import uuid
 
@@ -27,10 +28,15 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
+from canonical_paths import (
+    CanonicalPathError,
+    get_canonical_data_paths,
+)
+
 
 LOGGER = logging.getLogger(__name__)
 
-FILE_VERSION = "4.0.0"
+FILE_VERSION = "4.1.0"
 SCHEMA_VERSION = 1
 
 VALID_STATUSES = {
@@ -81,15 +87,21 @@ class SignalTracker:
         history_file: Optional[str] = None,
         expiry_hours: int = 24,
         max_history: int = 10000,
+        project_root: Optional[Path] = None,
     ):
-        self.history_file = Path(
-            history_file
-            or os.getenv("SIGNAL_HISTORY_FILE", "signal_history.json")
-        )
+        try:
+            canonical_paths = get_canonical_data_paths(
+                project_root=project_root,
+                history_file=history_file,
+            )
+        except (CanonicalPathError, ValueError, TypeError) as exc:
+            raise SignalTrackerError(
+                f"Invalid canonical History path: {exc}"
+            ) from exc
 
-        self.backup_file = self.history_file.with_suffix(
-            self.history_file.suffix + ".bak"
-        )
+        self.project_root = canonical_paths.project_root
+        self.history_file = canonical_paths.history_file
+        self.backup_file = canonical_paths.history_backup_file
 
         self.expiry_hours = max(1, int(expiry_hours))
         self.max_history = max(100, int(max_history))
@@ -305,7 +317,6 @@ class SignalTracker:
                         backup_error,
                     )
 
-                    # Do not silently overwrite corrupted history.
                     raise SignalTrackerError(
                         "History and backup are unreadable. "
                         "Preserve the files and investigate before "
@@ -344,7 +355,6 @@ class SignalTracker:
                 file.flush()
                 os.fsync(file.fileno())
 
-            # Preserve previous valid file as backup.
             if self.history_file.exists():
                 shutil.copy2(
                     self.history_file,
@@ -772,10 +782,7 @@ class SignalTracker:
 
         changed = True
 
-        # ------------------------------------------
         # Expiry
-        # ------------------------------------------
-
         expiry = self._parse_datetime(
             signal.get("expiry_at")
         )
@@ -790,10 +797,7 @@ class SignalTracker:
             signal["last_processed_candle"] = candle_key
             return True
 
-        # ------------------------------------------
         # Entry touch
-        # ------------------------------------------
-
         if status == "PENDING":
 
             if low <= entry <= high:
@@ -815,10 +819,7 @@ class SignalTracker:
                 signal["last_update_at"] = self._now_iso()
                 return True
 
-        # ------------------------------------------
         # Stop loss: conservative priority
-        # ------------------------------------------
-
         if low <= stop:
             self._mark_terminal(
                 signal,
@@ -829,10 +830,7 @@ class SignalTracker:
             signal["last_processed_candle"] = candle_key
             return True
 
-        # ------------------------------------------
         # Target milestones
-        # ------------------------------------------
-
         reached = signal.get("reached_targets", [])
 
         target_levels = [
@@ -857,7 +855,6 @@ class SignalTracker:
 
         signal["reached_targets"] = reached
 
-        # Highest reached target is the current milestone.
         if "T3" in reached:
             self._mark_terminal(
                 signal,
