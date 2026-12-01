@@ -2,11 +2,12 @@
 """
 File: signal_tracker_adapter.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.1
+Version: 4.0.2
 
 Purpose:
 - Convert approved TradingSignal objects into SignalTracker payloads.
-- Register successful ScannerResult signals.
+- Enforce symbol-wide duplicate checks before registration.
+- Block active-signal and terminal-cooldown duplicates.
 - Keep tracking failures non-blocking.
 - Never execute trades or confirm real fills.
 """
@@ -88,8 +89,13 @@ class SignalTrackerAdapter:
     """
     Safe adapter between ScannerResult and SignalTracker.
 
-    This module does not modify Scanner or Tracker state
-    except by calling the tracker's public register_signal().
+    Duplicate policy:
+    - Symbol-wide active signals are blocked.
+    - Terminal signals inside cooldown are blocked.
+    - Duplicate signal IDs are blocked.
+    - If duplicate checking is unavailable, registration fails closed.
+
+    This adapter never executes orders.
     """
 
     def __init__(self, tracker, logger=None):
@@ -110,7 +116,7 @@ class SignalTrackerAdapter:
             _get(signal, "symbol", default="")
         ).strip().upper()
 
-        if not symbol.endswith("USDT"):
+        if not symbol.endswith("USDT") or len(symbol) <= 4:
             raise SignalTrackerAdapterError(
                 "Only Binance Spot USDT signals are accepted."
             )
@@ -172,19 +178,39 @@ class SignalTrackerAdapter:
         targets = _get(signal, "targets", default={})
 
         t1_value = _get(
-            levels, "target_1", "t1",
-            default=_get(targets, "target_1", "t1",
-                         default=_get(signal, "target_1", "t1")),
+            levels,
+            "target_1",
+            "t1",
+            default=_get(
+                targets,
+                "target_1",
+                "t1",
+                default=_get(signal, "target_1", "t1"),
+            ),
         )
+
         t2_value = _get(
-            levels, "target_2", "t2",
-            default=_get(targets, "target_2", "t2",
-                         default=_get(signal, "target_2", "t2")),
+            levels,
+            "target_2",
+            "t2",
+            default=_get(
+                targets,
+                "target_2",
+                "t2",
+                default=_get(signal, "target_2", "t2"),
+            ),
         )
+
         t3_value = _get(
-            levels, "target_3", "t3",
-            default=_get(targets, "target_3", "t3",
-                         default=_get(signal, "target_3", "t3")),
+            levels,
+            "target_3",
+            "t3",
+            default=_get(
+                targets,
+                "target_3",
+                "t3",
+                default=_get(signal, "target_3", "t3"),
+            ),
         )
 
         t1 = _number(t1_value, "target_1")
@@ -229,14 +255,73 @@ class SignalTrackerAdapter:
             "expiry_at": expiry_at,
         }
 
+    def _duplicate_result(
+        self,
+        payload: dict[str, Any],
+        reason: str,
+    ) -> dict[str, Any]:
+        self.logger.info(
+            "%s: duplicate signal blocked. %s",
+            payload["symbol"],
+            reason,
+        )
+
+        return {
+            "success": False,
+            "duplicate": True,
+            "signal_id": payload["signal_id"],
+            "error": reason,
+        }
+
     def register_signal(self, signal: Any) -> dict[str, Any]:
+        payload = None
+
         try:
             payload = self.to_tracker_payload(signal)
+
+            # -------------------------------------------------
+            # SYMBOL-WIDE DUPLICATE CHECK
+            # -------------------------------------------------
+
+            duplicate_check = getattr(
+                self.tracker,
+                "is_duplicate",
+                None,
+            )
+
+            if not callable(duplicate_check):
+                raise SignalTrackerAdapterError(
+                    "Tracker is missing is_duplicate(); "
+                    "registration blocked safely."
+                )
+
+            is_duplicate = duplicate_check(
+                symbol=payload["symbol"],
+                timeframe=payload["timeframe"],
+            )
+
+            if is_duplicate is True:
+                return self._duplicate_result(
+                    payload,
+                    "An active signal exists or the symbol "
+                    "is still inside its duplicate cooldown.",
+                )
+
+            # -------------------------------------------------
+            # REGISTER AFTER DUPLICATE CHECK
+            # -------------------------------------------------
+
             result = self.tracker.register_signal(payload)
 
             if not isinstance(result, dict):
                 raise SignalTrackerAdapterError(
                     "Tracker returned an invalid registration result."
+                )
+
+            if result.get("duplicate") is True:
+                return self._duplicate_result(
+                    payload,
+                    "This signal_id has already been registered.",
                 )
 
             if result.get("success") is not True:
@@ -246,7 +331,7 @@ class SignalTrackerAdapter:
 
             return {
                 "success": True,
-                "duplicate": bool(result.get("duplicate", False)),
+                "duplicate": False,
                 "signal_id": payload["signal_id"],
                 "error": None,
             }
@@ -259,8 +344,10 @@ class SignalTrackerAdapter:
             return {
                 "success": False,
                 "duplicate": False,
-                "signal_id": str(
-                    _get(signal, "signal_id", default="")
+                "signal_id": (
+                    payload["signal_id"]
+                    if payload is not None
+                    else str(_get(signal, "signal_id", default=""))
                 ),
                 "error": f"{type(exc).__name__}: {exc}",
             }
@@ -289,13 +376,16 @@ class SignalTrackerAdapter:
             result = self.register_signal(signal)
             report["results"].append(result)
 
-            if not result["success"]:
+            # Duplicate is a safely blocked outcome, not a failure.
+            if result.get("duplicate") is True:
+                report["duplicates"] += 1
+
+            elif result.get("success") is True:
+                report["registered"] += 1
+
+            else:
                 report["failed"] += 1
                 report["success"] = False
-            elif result["duplicate"]:
-                report["duplicates"] += 1
-            else:
-                report["registered"] += 1
 
         return report
 
