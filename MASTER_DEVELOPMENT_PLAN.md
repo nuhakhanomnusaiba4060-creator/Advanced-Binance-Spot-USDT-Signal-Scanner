@@ -403,3 +403,178 @@ Verify complete dependency and interface contracts.
 Then freeze the verified baseline and proceed to Phase 2.
 
 No source code was modified during this audit.
+
+---
+
+DEVELOPMENT RECONCILIATION — 2026-12-01
+
+This reconciliation updates the project status and supersedes older progress statements where they conflict.
+
+1. BRANCH CHECKPOINT
+
+- Development branch: "v4-balanced-development"
+- Development HEAD before documentation reconciliation: "dd4031d1470ce7a1e9bf1cd53782b4d1da0ccb41"
+- Production branch: "main"
+- Production HEAD checked: "710320588e34cd0c7bbdf787171047c9404eb9ef"
+- Production branch modified: No
+
+The "main" branch must remain unchanged during development.
+
+2. VERIFIED COMPLETED WORK
+
+The following work has been completed:
+
+1. "canonical_paths.py" v1.0.0
+2. "signal_tracker.py" v4.1.0 canonical path integration
+3. "signal_analytics.py" v4.1.0 canonical path integration
+4. "tests/test_canonical_paths.py"
+5. "tests/test_data_path_integration.py" v1.0.0
+6. Tracker and Analytics canonical path compatibility tests
+
+Latest user-provided full pytest result:
+
+"156 passed, 3 xpassed, 0 failures"
+
+The V4 System Test workflow also completed without starting the scanner or placing live orders.
+
+These results verify the reported test suite, not complete production readiness.
+
+3. CONFIRMED OUTSTANDING BLOCKERS
+
+3.1 Tracker Application Integration
+
+"main.py" currently initializes:
+
+"self.signal_tracker = None"
+
+The application does not instantiate "SignalTracker".
+
+3.2 Duplicate Detection
+
+The pipeline expects one of:
+
+- "is_duplicate()"
+- "check_duplicate()"
+- "has_active_signal()"
+
+The current Tracker implementation does not expose these methods.
+
+3.3 Signal Registration
+
+The inspected final application run path does not register approved ranked signals using "register_signal()".
+
+Therefore, the full signal lifecycle from scanner to History has not been established.
+
+3.4 Analytics Workflow Execution
+
+".github/workflows/analytics.yml" currently performs compilation, JSON checks and artifact archival.
+
+It does not execute "run_analytics()".
+
+3.5 Analytics Entry Point
+
+"signal_analytics.py" exposes "run_analytics()" but the inspected source does not contain a CLI entry point.
+
+The workflow must explicitly invoke the function or use a tested CLI entry point.
+
+3.6 Daily Report Schedule
+
+The required 00:05 Bangladesh-time reporting schedule has not been implemented.
+
+3.7 Scanner Automation
+
+".github/workflows/scanner.yml" remains preflight-only.
+
+Scanner automation must remain disabled until all safety and integration gates pass.
+
+3.8 Durable History Persistence
+
+Durable History persistence between separate GitHub-hosted runner executions has not been demonstrated.
+
+A runner's local filesystem must not be treated as permanent storage.
+
+4. CORRECTED PROJECT STATUS
+
+Work| Status
+Canonical path implementation| Completed checkpoint
+Canonical path tests| Completed checkpoint
+Tracker-to-application integration| Blocked
+Duplicate detection integration| Blocked
+Approved signal registration| Blocked
+Durable History persistence| Not verified
+Analytics workflow execution| Not implemented
+Daily report schedule| Not implemented
+End-to-end Tracking and Analytics| Not completed
+Final profitability validation| Not started
+Live scanner activation| Not authorized
+
+5. REQUIRED NEXT EXECUTION ORDER
+
+Phase A — Tracker Integration
+
+1. Implement duplicate detection in "signal_tracker.py".
+2. Define active and terminal signal status semantics.
+3. Instantiate the canonical Tracker in "main.py".
+4. Connect duplicate validation to the Tracker.
+5. Register each final approved signal exactly once.
+6. Add restart persistence and duplicate registration tests.
+7. Run targeted and full regression tests.
+
+Phase B — Durable History
+
+1. Define the permanent History storage strategy.
+2. Verify persistence across separate GitHub Actions runs.
+3. Verify backup and recovery.
+4. Verify data integrity and concurrency behavior.
+5. Keep recurring scanner execution disabled until verified.
+
+Phase C — Analytics Workflow
+
+1. Add explicit Analytics execution.
+2. Verify canonical History input.
+3. Verify Analytics output.
+4. Verify snapshot timestamp consistency.
+5. Verify backup and error handling.
+6. Add fixture-based report reconciliation tests.
+
+Phase D — Daily Reporting
+
+Implement the 00:05 Bangladesh-time report schedule only after durable History and Analytics execution are verified.
+
+Verify Telegram delivery and report completeness.
+
+Phase E — Final Validation
+
+1. Complete full pipeline integration.
+2. Complete historical backtesting.
+3. Complete out-of-sample validation.
+4. Complete at least 100 entry-eligible forward observations.
+5. Analyze net returns after fees and slippage.
+6. Review drawdown, profit factor and signal quality.
+7. Freeze and review the release candidate.
+
+6. SAFETY REQUIREMENTS
+
+- Binance Spot USDT only.
+- No Futures or Margin.
+- No short selling.
+- No automatic order execution.
+- Do not enable live scanner automation during development.
+- Do not treat entry touch as actual fill.
+- Do not treat target touch as realized PNL.
+- Do not fabricate profitability, fees or slippage.
+- Do not weaken validation gates to increase signal count.
+- Preserve the production "main" branch.
+- Require complete-file review and actual test evidence for every source change.
+
+7. CURRENT NEXT TASK
+
+The next development task is:
+
+"signal_tracker.py" — duplicate detection and application integration contract.
+
+After that, update and test "main.py".
+
+Do not activate Analytics scheduling or scanner automation before the relevant integration and persistence gates pass.
+
+This reconciliation is a documentation update only. It does not certify live readiness or profitability and does not activate any workflow.
