@@ -2,19 +2,22 @@
 """
 File: signal_tracker_adapter.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.2
+Version: 4.0.3
 
 Purpose:
 - Convert approved TradingSignal objects into SignalTracker payloads.
-- Enforce symbol-wide duplicate checks before registration.
-- Block active-signal and terminal-cooldown duplicates.
-- Keep tracking failures non-blocking.
+- Use symbol-wide duplicate detection when supported.
+- Preserve compatibility with Tracker implementations without
+  an is_duplicate() method.
+- Preserve idempotent registration by signal_id.
+- Report registration and storage failures accurately.
 - Never execute trades or confirm real fills.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime
 from enum import Enum
 from typing import Any
@@ -41,6 +44,7 @@ def _get(obj: Any, *names: str, default=None):
         for name in names:
             if hasattr(obj, name):
                 return getattr(obj, name)
+
     return default
 
 
@@ -48,12 +52,13 @@ def _plain(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
 
-    enum_value = getattr(value, "value", None)
-    if enum_value is not None:
-        return enum_value
-
     if isinstance(value, datetime):
         return value.isoformat()
+
+    enum_value = getattr(value, "value", None)
+
+    if enum_value is not None:
+        return enum_value
 
     if hasattr(value, "isoformat") and callable(value.isoformat):
         try:
@@ -71,10 +76,7 @@ def _number(value: Any, field: str) -> float:
 
         result = float(value)
 
-        if result <= 0 or result != result:
-            raise ValueError
-
-        if result in (float("inf"), float("-inf")):
+        if not math.isfinite(result) or result <= 0:
             raise ValueError
 
         return result
@@ -87,15 +89,14 @@ def _number(value: Any, field: str) -> float:
 
 class SignalTrackerAdapter:
     """
-    Safe adapter between ScannerResult and SignalTracker.
+    Adapter between approved scanner signals and SignalTracker.
 
-    Duplicate policy:
-    - Symbol-wide active signals are blocked.
-    - Terminal signals inside cooldown are blocked.
-    - Duplicate signal IDs are blocked.
-    - If duplicate checking is unavailable, registration fails closed.
-
-    This adapter never executes orders.
+    Duplicate behavior:
+    1. If tracker.is_duplicate() exists, use it.
+    2. If it does not exist, do not reject the tracker.
+    3. Always respect the result of tracker.register_signal().
+    4. The native SignalTracker provides symbol-wide duplicate
+       detection through is_duplicate().
     """
 
     def __init__(self, tracker, logger=None):
@@ -217,7 +218,6 @@ class SignalTrackerAdapter:
         t2 = _number(t2_value, "target_2")
         t3 = _number(t3_value, "target_3")
 
-        # SignalTracker requires strictly increasing targets.
         if not stop < entry < t1 < t2 < t3:
             raise SignalTrackerAdapterError(
                 "Invalid BUY price order. Required: "
@@ -229,7 +229,7 @@ class SignalTrackerAdapter:
         )
 
         expiry_at = _plain(
-            _get(signal, "expires_at", "expiry_at")
+            _get(signal, "expiry_at", "expires_at")
         )
 
         strategy = _plain(
@@ -261,7 +261,7 @@ class SignalTrackerAdapter:
         reason: str,
     ) -> dict[str, Any]:
         self.logger.info(
-            "%s: duplicate signal blocked. %s",
+            "%s: duplicate signal blocked: %s",
             payload["symbol"],
             reason,
         )
@@ -279,38 +279,29 @@ class SignalTrackerAdapter:
         try:
             payload = self.to_tracker_payload(signal)
 
-            # -------------------------------------------------
-            # SYMBOL-WIDE DUPLICATE CHECK
-            # -------------------------------------------------
-
+            # Optional symbol-wide duplicate check.
+            # Native SignalTracker implements this method.
+            # Compatible mock/custom trackers may not implement it.
             duplicate_check = getattr(
                 self.tracker,
                 "is_duplicate",
                 None,
             )
 
-            if not callable(duplicate_check):
-                raise SignalTrackerAdapterError(
-                    "Tracker is missing is_duplicate(); "
-                    "registration blocked safely."
+            if callable(duplicate_check):
+                is_duplicate = duplicate_check(
+                    symbol=payload["symbol"],
+                    timeframe=payload["timeframe"],
                 )
 
-            is_duplicate = duplicate_check(
-                symbol=payload["symbol"],
-                timeframe=payload["timeframe"],
-            )
+                if is_duplicate is True:
+                    return self._duplicate_result(
+                        payload,
+                        "An active signal exists or the symbol "
+                        "is still inside duplicate cooldown.",
+                    )
 
-            if is_duplicate is True:
-                return self._duplicate_result(
-                    payload,
-                    "An active signal exists or the symbol "
-                    "is still inside its duplicate cooldown.",
-                )
-
-            # -------------------------------------------------
-            # REGISTER AFTER DUPLICATE CHECK
-            # -------------------------------------------------
-
+            # Registration is authoritative.
             result = self.tracker.register_signal(payload)
 
             if not isinstance(result, dict):
@@ -319,14 +310,21 @@ class SignalTrackerAdapter:
                 )
 
             if result.get("duplicate") is True:
-                return self._duplicate_result(
-                    payload,
-                    "This signal_id has already been registered.",
-                )
+                return {
+                    "success": bool(result.get("success", True)),
+                    "duplicate": True,
+                    "signal_id": payload["signal_id"],
+                    "error": None,
+                }
 
             if result.get("success") is not True:
                 raise SignalTrackerAdapterError(
-                    "Tracker did not confirm signal registration."
+                    str(
+                        result.get(
+                            "error",
+                            "Tracker did not confirm registration.",
+                        )
+                    )
                 )
 
             return {
@@ -347,12 +345,18 @@ class SignalTrackerAdapter:
                 "signal_id": (
                     payload["signal_id"]
                     if payload is not None
-                    else str(_get(signal, "signal_id", default=""))
+                    else str(
+                        _get(signal, "signal_id", default="")
+                    )
                 ),
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
-    def register_signals(self, signals: list[Any]) -> dict[str, Any]:
+    def register_signals(
+        self,
+        signals: list[Any],
+    ) -> dict[str, Any]:
+
         report = {
             "success": True,
             "total": 0,
@@ -371,12 +375,12 @@ class SignalTrackerAdapter:
             }
 
         report["total"] = len(signals)
+        errors = []
 
         for signal in signals:
             result = self.register_signal(signal)
             report["results"].append(result)
 
-            # Duplicate is a safely blocked outcome, not a failure.
             if result.get("duplicate") is True:
                 report["duplicates"] += 1
 
@@ -387,10 +391,22 @@ class SignalTrackerAdapter:
                 report["failed"] += 1
                 report["success"] = False
 
+                error = result.get("error")
+
+                if error:
+                    errors.append(str(error))
+
+        if errors:
+            report["error"] = "; ".join(errors)
+
         return report
 
     def track_scan_result(self, scan_result: Any) -> dict[str, Any]:
-        success = _get(scan_result, "success", default=False)
+        success = _get(
+            scan_result,
+            "success",
+            default=False,
+        )
 
         if success is not True:
             return {
@@ -423,7 +439,7 @@ class SignalTrackerAdapter:
 
 class TrackedScanner:
     """
-    Non-blocking composition wrapper.
+    Non-blocking scanner and tracker composition.
 
     Scanner result is returned unchanged even if tracking fails.
     """
@@ -435,7 +451,9 @@ class TrackedScanner:
         logger=None,
     ):
         if not callable(getattr(scanner, "scan_once", None)):
-            raise TypeError("scanner must expose scan_once().")
+            raise TypeError(
+                "scanner must expose scan_once()."
+            )
 
         self.scanner = scanner
         self.tracker_adapter = tracker_adapter
@@ -455,7 +473,6 @@ class TrackedScanner:
             )
 
         except Exception:
-            # Tracking must never replace or block scanner result.
             self.logger.exception(
                 "Non-blocking tracker integration failed."
             )
