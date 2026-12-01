@@ -2,7 +2,7 @@
 """
 File: signal_tracker.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.0
+Version: 4.1.0
 
 Purpose:
 - Track Spot BUY signal lifecycle.
@@ -10,6 +10,9 @@ Purpose:
 - Track Stop Loss and T1/T2/T3 milestones.
 - Never claim that an entry touch is an actual trade fill.
 - Persist history safely using atomic JSON writes and backups.
+- Enforce atomic symbol-wide duplicate protection during registration.
+- Preserve duplicate signal_id idempotency.
+- Enforce a configurable cooldown after terminal signals.
 - No order execution. No Futures. No Margin.
 """
 
@@ -30,8 +33,10 @@ from typing import Any, Optional
 
 LOGGER = logging.getLogger(__name__)
 
-FILE_VERSION = "4.0.0"
+FILE_VERSION = "4.1.0"
 SCHEMA_VERSION = 1
+
+DEFAULT_DUPLICATE_COOLDOWN_MINUTES = 360
 
 VALID_STATUSES = {
     "PENDING",
@@ -60,6 +65,15 @@ class SignalTracker:
     """
     Persistent signal lifecycle tracker.
 
+    Duplicate policy:
+    - Same signal_id: idempotent success; no new record.
+    - Same symbol with an active signal: reject registration.
+    - Same symbol inside terminal cooldown: reject registration.
+    - Different symbols: independent registration.
+
+    Symbol-wide duplicate validation and registration are performed
+    under the same RLock to prevent same-process thread races.
+
     Expected candle format:
         {
             "open_time": 1795900000000,
@@ -71,8 +85,6 @@ class SignalTracker:
         }
 
     Candle timestamps may be Unix milliseconds or ISO strings.
-
-    Important:
     Entry touch is NOT proof of actual order execution.
     """
 
@@ -81,6 +93,9 @@ class SignalTracker:
         history_file: Optional[str] = None,
         expiry_hours: int = 24,
         max_history: int = 10000,
+        duplicate_cooldown_minutes: int = (
+            DEFAULT_DUPLICATE_COOLDOWN_MINUTES
+        ),
     ):
         self.history_file = Path(
             history_file
@@ -93,6 +108,10 @@ class SignalTracker:
 
         self.expiry_hours = max(1, int(expiry_hours))
         self.max_history = max(100, int(max_history))
+        self.duplicate_cooldown_minutes = max(
+            0,
+            int(duplicate_cooldown_minutes),
+        )
 
         self._lock = threading.RLock()
 
@@ -144,9 +163,7 @@ class SignalTracker:
                     return None
 
                 if text.replace(".", "", 1).isdigit():
-                    return SignalTracker._parse_datetime(
-                        float(text)
-                    )
+                    return SignalTracker._parse_datetime(float(text))
 
                 dt = datetime.fromisoformat(
                     text.replace("Z", "+00:00")
@@ -174,10 +191,7 @@ class SignalTracker:
             if number <= 0 or number != number:
                 return None
 
-            if number == float("inf"):
-                return None
-
-            if number == float("-inf"):
+            if number == float("inf") or number == float("-inf"):
                 return None
 
             return number
@@ -191,7 +205,6 @@ class SignalTracker:
             for name in names:
                 if name in data:
                     return data[name]
-
         else:
             for name in names:
                 if hasattr(data, name):
@@ -208,6 +221,133 @@ class SignalTracker:
         return SignalTracker._number(
             SignalTracker._get(data, *names)
         )
+
+    # --------------------------------------------------
+    # DUPLICATE DETECTION
+    # --------------------------------------------------
+
+    def _is_duplicate_unlocked(
+        self,
+        symbol: str,
+        now: datetime,
+    ) -> tuple[bool, str, Optional[dict[str, Any]]]:
+        """
+        Internal duplicate check.
+
+        Caller MUST hold self._lock.
+        Checks all timeframes because duplicate policy is symbol-wide.
+        """
+
+        target_symbol = self._normalize_symbol(symbol)
+
+        if not target_symbol or not target_symbol.endswith("USDT"):
+            return True, "INVALID_SYMBOL", None
+
+        cooldown = timedelta(
+            minutes=self.duplicate_cooldown_minutes
+        )
+
+        for record in reversed(self.history.get("signals", [])):
+            if record.get("symbol") != target_symbol:
+                continue
+
+            status = str(record.get("status", "")).upper()
+
+            if status not in TERMINAL_STATUSES:
+                return True, "ACTIVE_SIGNAL_EXISTS", record
+
+            if self.duplicate_cooldown_minutes <= 0:
+                continue
+
+            completed_at = self._parse_datetime(
+                record.get("completed_at")
+            )
+
+            # Compatibility fallback for older history records.
+            if completed_at is None:
+                completed_at = self._parse_datetime(
+                    record.get("last_update_at")
+                )
+
+            # Fail closed: terminal record with no reliable
+            # completion timestamp remains duplicate-protected.
+            if completed_at is None:
+                return True, "COOLDOWN_TIMESTAMP_UNAVAILABLE", record
+
+            if now < completed_at:
+                return True, "FUTURE_COMPLETION_TIMESTAMP", record
+
+            if now - completed_at < cooldown:
+                return True, "COOLDOWN_ACTIVE", record
+
+        return False, "NO_DUPLICATE", None
+
+    def is_duplicate(
+        self,
+        symbol: str,
+        timeframe: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """
+        Read-only symbol-wide duplicate check.
+
+        timeframe is accepted for API compatibility, but duplicate
+        protection intentionally applies across all timeframes.
+        """
+
+        target_symbol = self._normalize_symbol(symbol)
+
+        if not target_symbol or not target_symbol.endswith("USDT"):
+            return True
+
+        current_time = (
+            self._parse_datetime(now)
+            if now is not None
+            else self._now()
+        )
+
+        if current_time is None:
+            return True
+
+        with self._lock:
+            duplicate, _, _ = self._is_duplicate_unlocked(
+                target_symbol,
+                current_time,
+            )
+            return duplicate
+
+    def check_duplicate(
+        self,
+        symbol: str,
+        timeframe: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Backward-compatible alias for is_duplicate()."""
+
+        return self.is_duplicate(
+            symbol=symbol,
+            timeframe=timeframe,
+            now=now,
+        )
+
+    def has_active_signal(
+        self,
+        symbol: str,
+        timeframe: Optional[str] = None,
+    ) -> bool:
+        """Return whether the symbol has any non-terminal signal."""
+
+        target_symbol = self._normalize_symbol(symbol)
+
+        if not target_symbol:
+            return False
+
+        with self._lock:
+            return any(
+                record.get("symbol") == target_symbol
+                and record.get("status") not in TERMINAL_STATUSES
+                for record in self.history.get("signals", [])
+            )
 
     # --------------------------------------------------
     # FILE STORAGE
@@ -305,7 +445,6 @@ class SignalTracker:
                         backup_error,
                     )
 
-                    # Do not silently overwrite corrupted history.
                     raise SignalTrackerError(
                         "History and backup are unreadable. "
                         "Preserve the files and investigate before "
@@ -344,7 +483,6 @@ class SignalTracker:
                 file.flush()
                 os.fsync(file.fileno())
 
-            # Preserve previous valid file as backup.
             if self.history_file.exists():
                 shutil.copy2(
                     self.history_file,
@@ -530,14 +668,18 @@ class SignalTracker:
 
     def register_signal(self, signal: Any) -> dict[str, Any]:
         """
-        Register a new signal.
+        Atomically register a signal.
 
-        Duplicate signal_id is not registered twice.
+        The same signal_id check is performed first to preserve
+        idempotent success. Symbol-wide active/cooldown validation,
+        append and persistence then occur under the same RLock.
         """
 
         normalized = self._extract_signal_data(signal)
 
         with self._lock:
+            # Same-ID retry must remain idempotent, even though
+            # that signal itself is active.
             existing = self._find_signal(
                 normalized["signal_id"]
             )
@@ -546,7 +688,29 @@ class SignalTracker:
                 return {
                     "success": True,
                     "duplicate": True,
+                    "reason": "DUPLICATE_SIGNAL_ID",
                     "signal": copy.deepcopy(existing),
+                }
+
+            now = self._now()
+
+            duplicate, reason, duplicate_record = (
+                self._is_duplicate_unlocked(
+                    normalized["symbol"],
+                    now,
+                )
+            )
+
+            if duplicate:
+                return {
+                    "success": False,
+                    "duplicate": True,
+                    "reason": reason,
+                    "signal": (
+                        copy.deepcopy(duplicate_record)
+                        if duplicate_record is not None
+                        else None
+                    ),
                 }
 
             record = {
@@ -570,11 +734,18 @@ class SignalTracker:
             }
 
             self.history["signals"].append(record)
-            self._save_history()
+
+            try:
+                self._save_history()
+            except Exception:
+                # Do not leave an unpersisted registration in memory.
+                self.history["signals"].pop()
+                raise
 
             return {
                 "success": True,
                 "duplicate": False,
+                "reason": "REGISTERED",
                 "signal": copy.deepcopy(record),
             }
 
@@ -586,7 +757,6 @@ class SignalTracker:
         self,
         signal_id: str,
     ) -> Optional[dict[str, Any]]:
-
         for signal in self.history["signals"]:
             if signal.get("signal_id") == signal_id:
                 return signal
@@ -597,7 +767,6 @@ class SignalTracker:
         self,
         signal_id: str,
     ) -> Optional[dict[str, Any]]:
-
         with self._lock:
             signal = self._find_signal(signal_id)
 
@@ -612,13 +781,11 @@ class SignalTracker:
         symbol: Optional[str] = None,
         status: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-
         with self._lock:
             records = self.history["signals"]
 
             if symbol:
                 target_symbol = self._normalize_symbol(symbol)
-
                 records = [
                     item for item in records
                     if item.get("symbol") == target_symbol
@@ -626,7 +793,6 @@ class SignalTracker:
 
             if status:
                 target_status = str(status).upper()
-
                 records = [
                     item for item in records
                     if item.get("status") == target_status
@@ -642,7 +808,6 @@ class SignalTracker:
         self,
         candle: Any,
     ) -> Optional[dict[str, Any]]:
-
         is_closed = self._get(
             candle,
             "is_closed",
@@ -706,7 +871,6 @@ class SignalTracker:
         signal: dict[str, Any],
         candle: dict[str, Any],
     ) -> None:
-
         high = candle["high"]
         low = candle["low"]
 
@@ -733,7 +897,6 @@ class SignalTracker:
         status: str,
         candle_time: datetime,
     ) -> None:
-
         signal["status"] = status
         signal["completed_at"] = candle_time.isoformat()
         signal["last_update_at"] = self._now_iso()
@@ -746,7 +909,6 @@ class SignalTracker:
         signal: dict[str, Any],
         candle: dict[str, Any],
     ) -> bool:
-
         status = signal.get("status")
 
         if status in TERMINAL_STATUSES:
@@ -772,66 +934,34 @@ class SignalTracker:
 
         changed = True
 
-        # ------------------------------------------
-        # Expiry
-        # ------------------------------------------
-
         expiry = self._parse_datetime(
             signal.get("expiry_at")
         )
 
         if expiry and close_time > expiry:
-            self._mark_terminal(
-                signal,
-                "EXPIRED",
-                close_time,
-            )
-
+            self._mark_terminal(signal, "EXPIRED", close_time)
             signal["last_processed_candle"] = candle_key
             return True
 
-        # ------------------------------------------
-        # Entry touch
-        # ------------------------------------------
-
         if status == "PENDING":
-
             if low <= entry <= high:
                 signal["status"] = "ENTRY_TOUCHED"
-
-                signal["entry_touched_at"] = (
-                    close_time.isoformat()
-                )
-
+                signal["entry_touched_at"] = close_time.isoformat()
                 signal["entry_reference_price"] = entry
-
                 signal["notes"].append(
                     "Entry price touched by a closed 1-minute candle. "
                     "Actual order fill is not confirmed."
                 )
-
             else:
                 signal["last_processed_candle"] = candle_key
                 signal["last_update_at"] = self._now_iso()
                 return True
 
-        # ------------------------------------------
-        # Stop loss: conservative priority
-        # ------------------------------------------
-
+        # Conservative priority: Stop Loss before targets.
         if low <= stop:
-            self._mark_terminal(
-                signal,
-                "STOP_LOSS",
-                close_time,
-            )
-
+            self._mark_terminal(signal, "STOP_LOSS", close_time)
             signal["last_processed_candle"] = candle_key
             return True
-
-        # ------------------------------------------
-        # Target milestones
-        # ------------------------------------------
 
         reached = signal.get("reached_targets", [])
 
@@ -842,13 +972,8 @@ class SignalTracker:
         ]
 
         for target_name, target_price in target_levels:
-
-            if (
-                target_name not in reached
-                and high >= target_price
-            ):
+            if target_name not in reached and high >= target_price:
                 reached.append(target_name)
-
                 signal["notes"].append(
                     f"{target_name} touched by a closed "
                     "1-minute candle. Actual execution "
@@ -857,17 +982,10 @@ class SignalTracker:
 
         signal["reached_targets"] = reached
 
-        # Highest reached target is the current milestone.
         if "T3" in reached:
-            self._mark_terminal(
-                signal,
-                "T3",
-                close_time,
-            )
-
+            self._mark_terminal(signal, "T3", close_time)
         elif "T2" in reached:
             signal["status"] = "T2"
-
         elif "T1" in reached:
             signal["status"] = "T1"
 
@@ -885,13 +1003,6 @@ class SignalTracker:
         symbol: str,
         candles: list[Any],
     ) -> dict[str, Any]:
-        """
-        Update all active signals for a symbol.
-
-        Only explicitly closed candles are accepted.
-        Candles are processed chronologically.
-        """
-
         target_symbol = self._normalize_symbol(symbol)
 
         if not target_symbol.endswith("USDT"):
@@ -908,7 +1019,6 @@ class SignalTracker:
 
         for raw_candle in candles:
             candle = self._normalize_candle(raw_candle)
-
             if candle is not None:
                 normalized_candles.append(candle)
 
@@ -920,7 +1030,6 @@ class SignalTracker:
         skipped = 0
 
         with self._lock:
-
             active_signals = [
                 signal
                 for signal in self.history["signals"]
@@ -929,11 +1038,9 @@ class SignalTracker:
             ]
 
             for signal in active_signals:
-
                 signal_changed = False
 
                 for candle in normalized_candles:
-
                     created = self._parse_datetime(
                         signal.get("created_at")
                     )
@@ -942,10 +1049,7 @@ class SignalTracker:
                         continue
 
                     try:
-                        changed = self._process_candle(
-                            signal,
-                            candle,
-                        )
+                        changed = self._process_candle(signal, candle)
 
                         if changed:
                             signal_changed = True
@@ -955,7 +1059,6 @@ class SignalTracker:
                             "Signal update failed: %s",
                             signal.get("signal_id"),
                         )
-
                         skipped += 1
                         break
 
@@ -985,7 +1088,6 @@ class SignalTracker:
         self,
         now: Optional[datetime] = None,
     ) -> int:
-
         current_time = (
             self._parse_datetime(now)
             if now is not None
@@ -1000,9 +1102,7 @@ class SignalTracker:
         expired_count = 0
 
         with self._lock:
-
             for signal in self.history["signals"]:
-
                 if signal.get("status") in TERMINAL_STATUSES:
                     continue
 
@@ -1011,15 +1111,9 @@ class SignalTracker:
                 )
 
                 if expiry and current_time >= expiry:
-
                     signal["status"] = "EXPIRED"
-                    signal["completed_at"] = (
-                        current_time.isoformat()
-                    )
-                    signal["last_update_at"] = (
-                        self._now_iso()
-                    )
-
+                    signal["completed_at"] = current_time.isoformat()
+                    signal["last_update_at"] = self._now_iso()
                     expired_count += 1
 
             if expired_count:
@@ -1036,9 +1130,7 @@ class SignalTracker:
         signal_id: str,
         reason: str = "Cancelled manually.",
     ) -> bool:
-
         with self._lock:
-
             signal = self._find_signal(signal_id)
 
             if signal is None:
@@ -1050,13 +1142,9 @@ class SignalTracker:
             signal["status"] = "CANCELLED"
             signal["completed_at"] = self._now_iso()
             signal["last_update_at"] = self._now_iso()
-
-            signal["notes"].append(
-                str(reason)
-            )
+            signal["notes"].append(str(reason))
 
             self._save_history()
-
             return True
 
     # --------------------------------------------------
@@ -1064,9 +1152,7 @@ class SignalTracker:
     # --------------------------------------------------
 
     def get_summary(self) -> dict[str, Any]:
-
         with self._lock:
-
             signals = self.history["signals"]
 
             counts = {
@@ -1076,56 +1162,34 @@ class SignalTracker:
 
             for signal in signals:
                 status = signal.get("status")
-
                 if status in counts:
                     counts[status] += 1
 
-            total = len(signals)
-
             return {
-                "total_signals": total,
+                "total_signals": len(signals),
                 "status_counts": counts,
                 "entry_touched": sum(
-                    1
-                    for signal in signals
+                    1 for signal in signals
                     if signal.get("entry_touched_at")
                 ),
                 "target_1_reached": sum(
-                    1
-                    for signal in signals
-                    if "T1" in signal.get(
-                        "reached_targets",
-                        [],
-                    )
+                    1 for signal in signals
+                    if "T1" in signal.get("reached_targets", [])
                 ),
                 "target_2_reached": sum(
-                    1
-                    for signal in signals
-                    if "T2" in signal.get(
-                        "reached_targets",
-                        [],
-                    )
+                    1 for signal in signals
+                    if "T2" in signal.get("reached_targets", [])
                 ),
                 "target_3_reached": sum(
-                    1
-                    for signal in signals
-                    if "T3" in signal.get(
-                        "reached_targets",
-                        [],
-                    )
+                    1 for signal in signals
+                    if "T3" in signal.get("reached_targets", [])
                 ),
                 "actual_fills_confirmed": sum(
-                    1
-                    for signal in signals
-                    if signal.get(
-                        "actual_fill_confirmed",
-                        False,
-                    )
+                    1 for signal in signals
+                    if signal.get("actual_fill_confirmed", False)
                 ),
                 "realized_pnl_available": False,
-                "updated_at": self.history.get(
-                    "updated_at"
-                ),
+                "updated_at": self.history.get("updated_at"),
             }
 
     # --------------------------------------------------
@@ -1133,6 +1197,5 @@ class SignalTracker:
     # --------------------------------------------------
 
     def export_history(self) -> dict[str, Any]:
-
         with self._lock:
             return copy.deepcopy(self.history)
