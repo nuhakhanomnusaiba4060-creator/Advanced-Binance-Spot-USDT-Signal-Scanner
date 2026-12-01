@@ -2,7 +2,7 @@
 """
 File: pipeline_adapters.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 1.0.3
+Version: 1.0.4
 Python: 3.11+
 
 Purpose:
@@ -17,18 +17,12 @@ Safety:
 - Fail closed on missing or invalid data.
 - Maximum three ranked signals.
 
-Version 1.0.3:
-- Fixes ranking candidate integration.
-- Carries authoritative validation, scoring, risk,
-  entry and liquidity results into SignalRanker.
-- Requires explicit risk approval.
-- Requires explicit validation approval.
-- Preserves explicit BUY direction before ranking.
-- Requires explicit BUY direction after ranking.
-- Rejects ranked symbols not approved for ranking.
-- Supports RankingResult.ranked_signals.
-- Uses RankedSignal.classification.
-- Preserves all nine pipeline stages.
+Version 1.0.4:
+- Fixes RankedSignal compatibility.
+- Enforces BUY direction before ranking.
+- Does not require direction on RankedSignal output.
+- Preserves validation and risk approval checks.
+- Preserves USDT, classification and duplicate checks.
 """
 
 from __future__ import annotations
@@ -37,7 +31,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 
-ADAPTER_VERSION = "1.0.3"
+ADAPTER_VERSION = "1.0.4"
 
 REQUIRED_STAGES = (
     "fetch_market",
@@ -81,10 +75,8 @@ def read_value(
         if isinstance(obj, Mapping):
             if name in obj and obj[name] is not None:
                 return obj[name]
-
         else:
             value = getattr(obj, name, None)
-
             if value is not None:
                 return value
 
@@ -283,9 +275,7 @@ def candidate_is_validated(candidate: Any) -> bool:
         ),
     )
 
-    return (
-        read_value(validation, ("approved",)) is True
-    )
+    return read_value(validation, ("approved",)) is True
 
 
 def candidate_is_risk_approved(candidate: Any) -> bool:
@@ -295,12 +285,7 @@ def candidate_is_risk_approved(candidate: Any) -> bool:
         ("risk_result", "risk"),
     )
 
-    approved = read_value(
-        risk,
-        ("approved",),
-    )
-
-    return approved is True
+    return read_value(risk, ("approved",)) is True
 
 
 def ranked_classification(signal: Any) -> Optional[str]:
@@ -955,7 +940,6 @@ class PipelineAdapter:
             if risk_result is None:
                 continue
 
-            # Explicit risk rejection must never reach validation.
             if read_value(
                 risk_result,
                 ("approved",),
@@ -1094,7 +1078,6 @@ class PipelineAdapter:
             if validation_result is None:
                 continue
 
-            # Approval is mandatory independently of callback.
             if read_value(
                 validation_result,
                 ("approved",),
@@ -1186,16 +1169,16 @@ class PipelineAdapter:
             except PipelineAdapterError:
                 continue
 
+            # BUY must be explicit before entering the ranker.
             if not candidate_is_buy(candidate):
                 continue
 
             if symbol in seen_candidates:
                 continue
 
-            # Carry authoritative outputs from previous stages.
-            # Builder-specific fields are preserved.
             ranking_candidate = dict(candidate)
 
+            # Carry authoritative outputs from previous stages.
             ranking_candidate.update({
                 "symbol": symbol,
                 "direction": "BUY",
@@ -1252,13 +1235,13 @@ class PipelineAdapter:
             except PipelineAdapterError:
                 continue
 
-            # Reject symbols that were not approved for ranking.
             if symbol not in approved_symbols:
                 continue
 
-            # Enforce BUY direction again after ranking.
-            if not candidate_is_buy(signal):
-                continue
+            # IMPORTANT:
+            # RankedSignal from SignalRanker does not expose direction
+            # or side. BUY was explicitly enforced before ranking.
+            # Therefore, do not reject RankedSignal for missing direction.
 
             classification = ranked_classification(
                 signal
@@ -1323,17 +1306,17 @@ def build_stage_handlers(
 # CHANGE LOG
 # ---------------------------------------------------------------------
 
-# Version 1.0.3
+# Version 1.0.4
 # 1. Preserves all nine pipeline stages.
 # 2. Carries validation_result as validation.
 # 3. Carries scoring, risk_result, entry_plan and liquidity.
 # 4. Requires risk_result.approved is True.
 # 5. Requires validation_result.approved is True.
-# 6. Preserves explicit BUY direction before ranking.
-# 7. Requires explicit BUY direction after ranking.
+# 6. Requires explicit BUY direction before ranking.
+# 7. Supports RankedSignal objects without direction/side fields.
 # 8. Rejects symbols not approved before ranking.
 # 9. Extracts RankingResult.ranked_signals.
-# 10. Uses RankedSignal.classification.
+# 10. Requires approved STRONG BUY / EXCELLENT BUY classification.
 # 11. Preserves duplicate protection and maximum three signals.
 #
 # Test Status:
