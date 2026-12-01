@@ -1,7 +1,8 @@
+
 """
 File: signal_tracker.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.2.0
+Version: 4.2.1
 
 Purpose:
 - Track Spot BUY signal lifecycle.
@@ -13,6 +14,7 @@ Purpose:
 - Detect duplicate signals by symbol.
 - Apply cooldown after terminal signal completion.
 - Preserve duplicate detection across restarts.
+- Serialize duplicate checking and registration atomically.
 - No order execution. No Futures. No Margin.
 """
 
@@ -39,7 +41,7 @@ from canonical_paths import (
 
 LOGGER = logging.getLogger(__name__)
 
-FILE_VERSION = "4.2.0"
+FILE_VERSION = "4.2.1"
 SCHEMA_VERSION = 1
 
 DEFAULT_DUPLICATE_COOLDOWN_MINUTES = 360
@@ -68,32 +70,6 @@ class SignalTrackerError(Exception):
 
 
 class SignalTracker:
-    """
-    Persistent signal lifecycle tracker.
-
-    Duplicate policy:
-    - Duplicate detection is symbol-wide.
-    - An active signal blocks another signal for the same symbol.
-    - A terminal signal blocks another signal during cooldown.
-    - Cooldown starts from completed_at, not created_at.
-    - Missing or invalid terminal completion time fails closed.
-    - Duplicate checks do not modify History.
-
-    Expected candle format:
-        {
-            "open_time": 1795900000000,
-            "close_time": 1795900059999,
-            "high": 0.3050,
-            "low": 0.3020,
-            "close": 0.3040,
-            "is_closed": True
-        }
-
-    Candle timestamps may be Unix milliseconds or ISO strings.
-
-    Important:
-    Entry touch is NOT proof of actual order execution.
-    """
 
     def __init__(
         self,
@@ -286,9 +262,6 @@ class SignalTracker:
     def _is_active_status(status: Any) -> bool:
         """
         Unknown or missing status is treated as active.
-
-        This is intentionally fail-closed so corrupted or
-        incomplete records cannot silently permit duplicates.
         """
         if not isinstance(status, str):
             return True
@@ -304,13 +277,6 @@ class SignalTracker:
         self,
         signal: dict[str, Any],
     ) -> Optional[datetime]:
-        """
-        Return terminal completion time.
-
-        completed_at is authoritative.
-        last_update_at is a compatibility fallback for older
-        terminal records that do not contain completed_at.
-        """
         completed_at = self._parse_datetime(
             signal.get("completed_at")
         )
@@ -322,20 +288,96 @@ class SignalTracker:
             signal.get("last_update_at")
         )
 
+    def _is_duplicate_unlocked(
+        self,
+        target_symbol: str,
+        current_time: datetime,
+    ) -> tuple[bool, Optional[str], Optional[dict[str, Any]]]:
+        """
+        Internal duplicate check.
+
+        IMPORTANT:
+        Caller must hold self._lock.
+
+        Returns:
+            (is_duplicate, reason, matching_record)
+        """
+
+        if not self._is_valid_spot_symbol(target_symbol):
+            return True, "INVALID_SYMBOL", None
+
+        cooldown = timedelta(
+            minutes=self.duplicate_cooldown_minutes
+        )
+
+        for signal in reversed(
+            self.history.get("signals", [])
+        ):
+            if not isinstance(signal, dict):
+                continue
+
+            signal_symbol = self._normalize_symbol(
+                signal.get("symbol")
+            )
+
+            if signal_symbol != target_symbol:
+                continue
+
+            status = signal.get("status")
+
+            if self._is_active_status(status):
+                return (
+                    True,
+                    "ACTIVE_SIGNAL_EXISTS",
+                    signal,
+                )
+
+            normalized_status = str(status).strip().upper()
+
+            if normalized_status not in TERMINAL_STATUSES:
+                return (
+                    True,
+                    "UNKNOWN_SIGNAL_STATUS",
+                    signal,
+                )
+
+            if self.duplicate_cooldown_minutes == 0:
+                continue
+
+            completed_at = self._terminal_completion_time(
+                signal
+            )
+
+            if completed_at is None:
+                return (
+                    True,
+                    "COOLDOWN_TIMESTAMP_MISSING",
+                    signal,
+                )
+
+            elapsed = current_time - completed_at
+
+            if elapsed < timedelta(0):
+                return (
+                    True,
+                    "COOLDOWN_TIMESTAMP_IN_FUTURE",
+                    signal,
+                )
+
+            if elapsed < cooldown:
+                return (
+                    True,
+                    "COOLDOWN_ACTIVE",
+                    signal,
+                )
+
+        return False, None, None
+
     def has_active_signal(
         self,
         symbol: Any,
         timeframe: Optional[str] = None,
     ) -> bool:
-        """
-        Check whether the symbol has any active signal.
-
-        Duplicate policy is symbol-wide. The timeframe argument
-        is accepted for compatibility but does not narrow the
-        duplicate scope.
-
-        Invalid symbols fail closed.
-        """
         target_symbol = self._normalize_symbol(symbol)
 
         if not self._is_valid_spot_symbol(target_symbol):
@@ -365,20 +407,6 @@ class SignalTracker:
         timeframe: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> bool:
-        """
-        Check whether a new signal should be blocked.
-
-        Returns True when:
-        - Symbol is invalid.
-        - An active signal exists for the symbol.
-        - A terminal signal is still inside cooldown.
-        - A terminal record has no trustworthy completion time.
-
-        Returns False only when no active signal exists and all
-        terminal signals for the symbol are outside cooldown.
-
-        This method is read-only.
-        """
         target_symbol = self._normalize_symbol(symbol)
 
         if not self._is_valid_spot_symbol(target_symbol):
@@ -394,55 +422,13 @@ class SignalTracker:
                     "Invalid duplicate-check timestamp."
                 )
 
-        cooldown = timedelta(
-            minutes=self.duplicate_cooldown_minutes
-        )
-
         with self._lock:
-            for signal in self.history.get("signals", []):
-                if not isinstance(signal, dict):
-                    continue
+            duplicate, _, _ = self._is_duplicate_unlocked(
+                target_symbol,
+                current_time,
+            )
 
-                signal_symbol = self._normalize_symbol(
-                    signal.get("symbol")
-                )
-
-                if signal_symbol != target_symbol:
-                    continue
-
-                status = signal.get("status")
-
-                if self._is_active_status(status):
-                    return True
-
-                normalized_status = str(status).strip().upper()
-
-                if normalized_status not in TERMINAL_STATUSES:
-                    return True
-
-                # Zero-minute cooldown means terminal signals
-                # do not block once they are terminal.
-                if self.duplicate_cooldown_minutes == 0:
-                    continue
-
-                completed_at = self._terminal_completion_time(
-                    signal
-                )
-
-                # Cannot safely establish cooldown expiry.
-                if completed_at is None:
-                    return True
-
-                elapsed = current_time - completed_at
-
-                # Future completion timestamp also fails closed.
-                if elapsed < timedelta(0):
-                    return True
-
-                if elapsed < cooldown:
-                    return True
-
-        return False
+            return duplicate
 
     def check_duplicate(
         self,
@@ -450,7 +436,6 @@ class SignalTracker:
         timeframe: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> bool:
-        """Compatibility alias for is_duplicate()."""
         return self.is_duplicate(
             symbol=symbol,
             timeframe=timeframe,
@@ -776,17 +761,23 @@ class SignalTracker:
 
     def register_signal(self, signal: Any) -> dict[str, Any]:
         """
-        Register a new signal.
+        Register a signal with atomic symbol-wide duplicate protection.
 
-        Duplicate signal_id is not registered twice.
+        The following operations are serialized under one RLock:
+        1. Duplicate signal_id check.
+        2. Symbol-wide active/cooldown check.
+        3. Append new signal.
+        4. Persist History.
 
-        Symbol-wide duplicate policy is exposed separately through
-        is_duplicate(). This method retains signal_id-level
-        registration protection for backward compatibility.
+        This protects concurrent threads using this tracker instance.
+        It does not provide cross-process file locking.
         """
+
         normalized = self._extract_signal_data(signal)
 
         with self._lock:
+
+            # Preserve existing idempotent behavior for same signal_id.
             existing = self._find_signal(
                 normalized["signal_id"]
             )
@@ -795,7 +786,29 @@ class SignalTracker:
                 return {
                     "success": True,
                     "duplicate": True,
+                    "reason": "DUPLICATE_SIGNAL_ID",
                     "signal": copy.deepcopy(existing),
+                }
+
+            # Symbol-wide duplicate check must happen inside
+            # the same lock as registration.
+            duplicate, reason, matching_record = (
+                self._is_duplicate_unlocked(
+                    normalized["symbol"],
+                    self._now(),
+                )
+            )
+
+            if duplicate:
+                return {
+                    "success": False,
+                    "duplicate": True,
+                    "reason": reason or "DUPLICATE_SIGNAL",
+                    "signal": (
+                        copy.deepcopy(matching_record)
+                        if matching_record is not None
+                        else None
+                    ),
                 }
 
             record = {
@@ -819,7 +832,28 @@ class SignalTracker:
             }
 
             self.history["signals"].append(record)
-            self._save_history()
+
+            try:
+                self._save_history()
+
+            except Exception:
+                # Roll back only the record created by this call.
+                for index in range(
+                    len(self.history["signals"]) - 1,
+                    -1,
+                    -1,
+                ):
+                    candidate = self.history["signals"][index]
+
+                    if (
+                        isinstance(candidate, dict)
+                        and candidate.get("signal_id")
+                        == normalized["signal_id"]
+                    ):
+                        self.history["signals"].pop(index)
+                        break
+
+                raise
 
             return {
                 "success": True,
@@ -1021,7 +1055,6 @@ class SignalTracker:
 
         changed = True
 
-        # Expiry
         expiry = self._parse_datetime(
             signal.get("expiry_at")
         )
@@ -1036,7 +1069,6 @@ class SignalTracker:
             signal["last_processed_candle"] = candle_key
             return True
 
-        # Entry touch
         if status == "PENDING":
 
             if low <= entry <= high:
@@ -1058,7 +1090,7 @@ class SignalTracker:
                 signal["last_update_at"] = self._now_iso()
                 return True
 
-        # Stop loss: conservative priority
+        # Conservative priority: Stop Loss before targets.
         if low <= stop:
             self._mark_terminal(
                 signal,
@@ -1069,7 +1101,6 @@ class SignalTracker:
             signal["last_processed_candle"] = candle_key
             return True
 
-        # Target milestones
         reached = signal.get("reached_targets", [])
 
         target_levels = [
@@ -1121,12 +1152,6 @@ class SignalTracker:
         symbol: str,
         candles: list[Any],
     ) -> dict[str, Any]:
-        """
-        Update all active signals for a symbol.
-
-        Only explicitly closed candles are accepted.
-        Candles are processed chronologically.
-        """
 
         target_symbol = self._normalize_symbol(symbol)
 
