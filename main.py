@@ -1,33 +1,24 @@
+
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.2
+Version: 4.0.3
 Python: 3.11+
 
 Purpose:
 - Main application entry point.
 - Connect the nine scanner pipeline stages.
 - Keep all processing Binance Spot USDT BUY-only.
-- Enforce fail-closed behavior when an engine interface is missing.
-- Send approved signals to Telegram without blocking scanner execution.
+- Use the real EntryEngine interface.
+- Normalize market timestamps for validation.
+- Connect SignalTracker and SignalTrackerAdapter.
+- Preserve original validated candidates after ranking.
+- Register complete TradingSignal objects using real trade levels.
+- Use Scanner.scan_once() and ScannerResult.final_signals.
+- Send approved RankedSignal objects to Telegram.
 - No order execution.
 
-Pipeline:
-1. fetch_market
-2. select_coins
-3. filter_market
-4. analyze_btc
-5. analyze_candidates
-6. build_entries
-7. calculate_risk
-8. validate_signals
-9. rank_signals
-
-IMPORTANT:
-- Unknown engine methods are never assumed.
-- Missing integrations stop or safely reject processing.
-- Duplicate-check must explicitly return False to approve continuation.
-- Telegram errors never stop the scanner.
+No strategy, scoring threshold, or ranking formula changes.
 """
 
 from __future__ import annotations
@@ -35,15 +26,18 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+import math
 import os
 import sys
 import traceback
+import uuid
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 
-VERSION = "4.0.2"
+VERSION = "4.0.3"
 SYSTEM_NAME = "Binance Spot Smart Signal Scanner V4"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -70,7 +64,6 @@ def setup_logging() -> logging.Logger:
 
     console = logging.StreamHandler()
     console.setFormatter(formatter)
-
     logger.addHandler(console)
 
     return logger
@@ -137,23 +130,20 @@ def as_list(value: Any) -> list:
 
 def symbol_of(obj: Any) -> str:
 
-    value = get_value(
-        obj,
-        "symbol",
-        default="",
-    )
-
-    return str(value or "").upper().strip()
+    return str(
+        get_value(
+            obj,
+            "symbol",
+            default="",
+        ) or ""
+    ).upper().strip()
 
 
 def is_spot_usdt_symbol(symbol: str) -> bool:
 
     symbol = str(symbol or "").upper().strip()
 
-    if not symbol.endswith("USDT"):
-        return False
-
-    if len(symbol) <= 4:
+    if not symbol.endswith("USDT") or len(symbol) <= 4:
         return False
 
     blocked_suffixes = (
@@ -163,10 +153,14 @@ def is_spot_usdt_symbol(symbol: str) -> bool:
         "BEARUSDT",
     )
 
-    if symbol.endswith(blocked_suffixes):
-        return False
+    return not symbol.endswith(blocked_suffixes)
 
-    return True
+
+def enum_value(value: Any) -> str:
+
+    return str(
+        getattr(value, "value", value) or ""
+    ).upper().strip()
 
 
 def is_approved_buy_signal(signal: Any) -> bool:
@@ -176,34 +170,197 @@ def is_approved_buy_signal(signal: Any) -> bool:
     if not is_spot_usdt_symbol(symbol):
         return False
 
-    side = str(
+    side = enum_value(
         get_value(
             signal,
             "side",
             "direction",
             default="BUY",
         )
-    ).upper().strip()
+    )
 
     if side not in ("BUY", "LONG"):
         return False
 
-    classification = str(
+    classification = enum_value(
         get_value(
             signal,
             "classification",
             "signal_type",
             default="",
         )
-    ).upper().strip()
+    )
 
-    if classification not in (
+    return classification in (
         "STRONG BUY",
         "EXCELLENT BUY",
-    ):
-        return False
+    )
 
-    return True
+
+def finite_float(value: Any, default=None):
+
+    try:
+        number = float(value)
+
+        if not math.isfinite(number):
+            return default
+
+        return number
+
+    except (TypeError, ValueError):
+        return default
+
+
+def to_timestamp(value: Any):
+
+    if value is None:
+        return None
+
+    if isinstance(value, datetime):
+
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+
+        return value.timestamp()
+
+    if isinstance(value, (int, float)):
+
+        number = finite_float(value)
+
+        if number is None:
+            return None
+
+        # Milliseconds to seconds.
+        if number > 100_000_000_000:
+            number /= 1000.0
+
+        return number
+
+    if isinstance(value, str):
+
+        try:
+            parsed = datetime.fromisoformat(
+                value.replace("Z", "+00:00")
+            )
+
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(
+                    tzinfo=timezone.utc
+                )
+
+            return parsed.timestamp()
+
+        except ValueError:
+            return None
+
+    return None
+
+
+def object_to_dict(obj: Any) -> dict:
+
+    if isinstance(obj, dict):
+        return dict(obj)
+
+    try:
+        module = importlib.import_module("models")
+        converter = getattr(
+            module,
+            "to_plain_dict",
+            None,
+        )
+
+        if callable(converter):
+            result = converter(obj)
+
+            if isinstance(result, dict):
+                return dict(result)
+
+    except Exception:
+        pass
+
+    if hasattr(obj, "__dict__"):
+        return dict(vars(obj))
+
+    return {}
+
+
+def normalize_market_snapshot(snapshot: Any) -> dict:
+
+    data = object_to_dict(snapshot)
+
+    timestamp = to_timestamp(
+        get_value(
+            snapshot,
+            "timestamp",
+            "captured_at",
+            "updated_at",
+            "time",
+        )
+    )
+
+    last_price = finite_float(
+        get_value(
+            snapshot,
+            "last_price",
+            "price",
+        )
+    )
+
+    bid = finite_float(
+        get_value(
+            snapshot,
+            "bid_price",
+            "bid",
+        )
+    )
+
+    ask = finite_float(
+        get_value(
+            snapshot,
+            "ask_price",
+            "ask",
+        )
+    )
+
+    spread = finite_float(
+        get_value(
+            snapshot,
+            "spread_percent",
+        )
+    )
+
+    if spread is None and bid and ask and bid > 0:
+        spread = ((ask - bid) / bid) * 100.0
+
+    data.update({
+        "symbol": symbol_of(snapshot),
+        "last_price": last_price,
+        "timestamp": timestamp,
+        "bid_price": bid,
+        "ask_price": ask,
+        "spread_percent": spread,
+    })
+
+    return data
+
+
+def normalize_liquidity(liquidity: Any) -> dict:
+
+    data = object_to_dict(liquidity)
+
+    timestamp = to_timestamp(
+        get_value(
+            liquidity,
+            "timestamp",
+            "captured_at",
+            "updated_at",
+            "time",
+        )
+    )
+
+    data["timestamp"] = timestamp
+
+    return data
 
 
 def call_with_supported_kwargs(
@@ -212,8 +369,7 @@ def call_with_supported_kwargs(
 ) -> Any:
     """
     Pass only supported keyword arguments.
-
-    Required arguments are not fabricated.
+    Required arguments are never fabricated.
     """
 
     try:
@@ -382,17 +538,26 @@ class RuntimeConfig:
                 "MAX_SIGNALS must be between 1 and 3."
             )
 
-        if self.capital_usdt <= 0:
+        if (
+            not math.isfinite(self.capital_usdt)
+            or self.capital_usdt <= 0
+        ):
             raise StartupError(
                 "SCANNER_CAPITAL_USDT must be greater than zero."
             )
 
-        if not 0 < self.risk_percent <= 1.0:
+        if (
+            not math.isfinite(self.risk_percent)
+            or not 0 < self.risk_percent <= 1.0
+        ):
             raise StartupError(
                 "Risk percentage must be above 0 and at most 1%."
             )
 
-        if not 0 < self.allocation_percent <= 100:
+        if (
+            not math.isfinite(self.allocation_percent)
+            or not 0 < self.allocation_percent <= 100
+        ):
             raise StartupError(
                 "Allocation percentage must be between 0 and 100."
             )
@@ -413,6 +578,14 @@ def load_runtime_config() -> RuntimeConfig:
 
     def config_value(names, default):
 
+        # Environment variables take precedence.
+        for name in names:
+
+            value = os.getenv(name)
+
+            if value is not None:
+                return value
+
         if config_module is not None:
 
             for name in names:
@@ -425,13 +598,6 @@ def load_runtime_config() -> RuntimeConfig:
 
                 if value is not None:
                     return value
-
-        for name in names:
-
-            value = os.getenv(name)
-
-            if value is not None:
-                return value
 
         return default
 
@@ -518,8 +684,8 @@ class EngineContainer:
         self.signal_validator = None
         self.signal_ranker = None
 
-        # Must be connected to a real duplicate-check service.
         self.signal_tracker = None
+        self.signal_tracker_adapter = None
 
         self.scanner = None
 
@@ -653,7 +819,32 @@ class EngineContainer:
             "Signal Ranker",
         )
 
-        logger.info("Engine initialization completed.")
+        # Tracker and adapter are mandatory integrations.
+        tracker_class = load_class(
+            "signal_tracker",
+            ("SignalTracker",),
+        )
+
+        adapter_class = load_class(
+            "signal_tracker_adapter",
+            ("SignalTrackerAdapter",),
+        )
+
+        try:
+            self.signal_tracker = tracker_class()
+
+            self.signal_tracker_adapter = adapter_class(
+                self.signal_tracker
+            )
+
+        except Exception as exc:
+            raise StartupError(
+                f"Cannot initialize SignalTracker integration: {exc}"
+            ) from exc
+
+        logger.info(
+            "Engine initialization completed."
+        )
 
 
 # =========================================================
@@ -670,6 +861,9 @@ class PipelineHandlers:
 
         self.e = engines
         self.config = config
+
+        # Original validated candidates retained after ranking.
+        self.ranked_candidate_map = {}
 
         self.handlers = {
             "fetch_market": self.fetch_market,
@@ -703,6 +897,17 @@ class PipelineHandlers:
                 "Market data returned no snapshots."
             )
 
+        snapshots = [
+            item
+            for item in snapshots
+            if is_spot_usdt_symbol(symbol_of(item))
+        ]
+
+        if not snapshots:
+            raise PipelineError(
+                "No eligible Binance Spot USDT market snapshots."
+            )
+
         return {
             "market_data": snapshots,
             "market_snapshot_count": len(snapshots),
@@ -714,7 +919,7 @@ class PipelineHandlers:
 
     def select_coins(self, context: dict) -> dict:
 
-        snapshots = context.get("market_data")
+        snapshots = context.get("market_data", [])
 
         result = self.e.coin_selector.select_from_snapshots(
             snapshots,
@@ -889,6 +1094,13 @@ class PipelineHandlers:
 
             snapshot = snapshots.get(symbol)
 
+            if snapshot is None:
+                logger.info(
+                    "%s skipped: market snapshot missing.",
+                    symbol,
+                )
+                continue
+
             candles = {}
 
             for timeframe in self.config.scan_timeframes:
@@ -1015,7 +1227,7 @@ class PipelineHandlers:
         }
 
     # -----------------------------------------------------
-    # Stage 6: Build Entries and Score
+    # Stage 6: Build Entries and Score Inputs
     # -----------------------------------------------------
 
     def build_entries(self, context: dict) -> dict:
@@ -1032,30 +1244,45 @@ class PipelineHandlers:
 
             symbol = analysis["symbol"]
 
-            common = {
-                "symbol": symbol,
-                "candidate": analysis["candidate"],
-                "market": analysis["market"],
-                "candles": analysis["candles"],
-                "technical": analysis["technical"],
-                "structure": analysis["structure"],
-                "volume": analysis["volume"],
-                "liquidity": analysis["liquidity"],
-                "fundamental": analysis["fundamental"],
-                "btc_regime": context["btc_regime"],
-            }
+            # EntryEngine expects a sequence of Candle objects,
+            # not a dictionary containing multiple timeframes.
+            candles_15m = analysis["candles"].get("15m", [])
+
+            if not candles_15m:
+                logger.info(
+                    "%s skipped: 15m candles unavailable for entry.",
+                    symbol,
+                )
+                continue
+
+            market = normalize_market_snapshot(
+                analysis["market"]
+            )
+
+            current_price = finite_float(
+                market.get("last_price")
+            )
+
+            if current_price is None or current_price <= 0:
+                logger.info(
+                    "%s skipped: invalid current market price.",
+                    symbol,
+                )
+                continue
 
             entry_plan = call_engine(
                 self.e.entry_engine,
                 (
-                    "build_entry",
-                    "build_plan",
-                    "create_entry",
-                    "generate_entry",
                     "analyze",
+                    "evaluate",
                 ),
                 "Entry Engine",
-                **common,
+                symbol=symbol,
+                candles=candles_15m,
+                current_price=current_price,
+                technical=analysis["technical"],
+                structure=analysis["structure"],
+                timeframe="15m",
             )
 
             entry_plan = require_result(
@@ -1074,7 +1301,6 @@ class PipelineHandlers:
                 "entry_quality": get_value(
                     entry_plan,
                     "entry_quality_score",
-                    "score",
                     default=None,
                 ),
 
@@ -1118,6 +1344,7 @@ class PipelineHandlers:
 
             scored_candidates.append({
                 **analysis,
+                "market_normalized": market,
                 "entry_plan": entry_plan,
                 "layer_scores": layer_scores,
             })
@@ -1173,23 +1400,11 @@ class PipelineHandlers:
                 default=None,
             )
 
-            if net_rr is None:
+            net_rr = finite_float(net_rr)
+
+            if net_rr is None or net_rr <= 0:
                 continue
 
-            try:
-                net_rr = float(net_rr)
-
-            except (TypeError, ValueError):
-                logger.warning(
-                    "%s skipped: invalid Net R:R value.",
-                    symbol,
-                )
-                continue
-
-            if net_rr <= 0:
-                continue
-
-            # 3.0R or higher maps to 100.
             layers["risk_reward"] = min(
                 100.0,
                 max(
@@ -1198,9 +1413,20 @@ class PipelineHandlers:
                 ),
             )
 
+            normalized_layers = {}
+
+            for name, value in layers.items():
+
+                number = finite_float(value)
+
+                if number is None:
+                    normalized_layers[name] = None
+                else:
+                    normalized_layers[name] = number
+
             if any(
                 value is None
-                for value in layers.values()
+                for value in normalized_layers.values()
             ):
                 logger.info(
                     "Skipping %s: one or more scoring layers missing.",
@@ -1219,7 +1445,7 @@ class PipelineHandlers:
 
             score_input = {
                 "symbol": symbol,
-                "layer_scores": layers,
+                "layer_scores": normalized_layers,
                 "data_valid": True,
                 "spot_pair_valid": is_spot_usdt_symbol(symbol),
                 "entry_valid": True,
@@ -1250,7 +1476,7 @@ class PipelineHandlers:
             results.append({
                 **item,
                 "risk_result": risk,
-                "layer_scores": layers,
+                "layer_scores": normalized_layers,
                 "scoring": scoring,
             })
 
@@ -1270,31 +1496,19 @@ class PipelineHandlers:
 
         validated = []
 
+        tracker = self.e.signal_tracker
+
+        if tracker is None:
+            raise PipelineError(
+                "SignalTracker is not connected."
+            )
+
         for item in context.get(
             "risk_scored_candidates",
             [],
         ):
 
             symbol = item["symbol"]
-
-            market = item["market"]
-            liquidity = item["liquidity"]
-
-            tracker = getattr(
-                self.e,
-                "signal_tracker",
-                None,
-            )
-
-            # Fail closed: no tracker means no signal approval.
-            if tracker is None:
-
-                logger.warning(
-                    "%s skipped: duplicate-check service not connected.",
-                    symbol,
-                )
-
-                continue
 
             duplicate_method = resolve_method(
                 tracker,
@@ -1303,7 +1517,7 @@ class PipelineHandlers:
                     "check_duplicate",
                     "has_active_signal",
                 ),
-                "Signal Tracker duplicate check",
+                "SignalTracker duplicate check",
             )
 
             duplicate_check = call_with_supported_kwargs(
@@ -1318,6 +1532,11 @@ class PipelineHandlers:
                     symbol,
                 )
                 continue
+
+            market = item["market_normalized"]
+            liquidity = normalize_liquidity(
+                item["liquidity"]
+            )
 
             validation = self.e.signal_validator.validate(
                 candidate=item["candidate"],
@@ -1366,6 +1585,8 @@ class PipelineHandlers:
             [],
         )
 
+        self.ranked_candidate_map = {}
+
         if not signals:
             return {
                 "ranked_signals": [],
@@ -1381,10 +1602,8 @@ class PipelineHandlers:
                 "select_top_signals",
             ),
             "Signal Ranker",
-            signals=signals,
             candidates=signals,
             max_signals=self.config.max_signals,
-            limit=self.config.max_signals,
         )
 
         result = require_result(
@@ -1412,10 +1631,312 @@ class PipelineHandlers:
             :self.config.max_signals
         ]
 
+        # Preserve the full original candidate for each RankedSignal.
+        validated_by_symbol = {
+            item["symbol"]: item
+            for item in signals
+        }
+
+        for ranked_signal in safe_signals:
+
+            symbol = symbol_of(ranked_signal)
+
+            original = validated_by_symbol.get(symbol)
+
+            if original is not None:
+                self.ranked_candidate_map[symbol] = original
+
         return {
             "ranked_signals": safe_signals,
             "signal_count": len(safe_signals),
         }
+
+
+# =========================================================
+# TRACKER SIGNAL CONSTRUCTION
+# =========================================================
+
+def create_trading_signal(
+    ranked_signal: Any,
+    original: dict,
+):
+    """
+    Build the complete models.TradingSignal from the original
+    validated candidate. Never invent missing price levels.
+    """
+
+    models = load_module("models")
+
+    required_names = (
+        "TradingSignal",
+        "TradeLevels",
+        "SignalScore",
+        "LayerScore",
+        "StrategyType",
+        "SignalType",
+        "SignalStatus",
+        "MarketRegime",
+    )
+
+    missing = [
+        name
+        for name in required_names
+        if not hasattr(models, name)
+    ]
+
+    if missing:
+        raise IntegrationError(
+            "models.py missing required model definitions: "
+            + ", ".join(missing)
+        )
+
+    symbol = symbol_of(ranked_signal)
+
+    if not is_spot_usdt_symbol(symbol):
+        raise IntegrationError(
+            "Tracker rejected a non-USDT Spot symbol."
+        )
+
+    classification = enum_value(
+        get_value(
+            ranked_signal,
+            "classification",
+            "signal_type",
+        )
+    )
+
+    if classification not in (
+        "STRONG BUY",
+        "EXCELLENT BUY",
+    ):
+        raise IntegrationError(
+            "Tracker rejected an unapproved signal classification."
+        )
+
+    entry_plan = original["entry_plan"]
+    risk = original["risk_result"]
+    scoring = original["scoring"]
+
+    entry = finite_float(
+        get_value(
+            risk,
+            "entry_price",
+            default=get_value(entry_plan, "entry_price"),
+        )
+    )
+
+    stop = finite_float(
+        get_value(
+            risk,
+            "stop_loss",
+            default=get_value(entry_plan, "stop_loss"),
+        )
+    )
+
+    target_1 = finite_float(
+        get_value(
+            risk,
+            "target_1",
+            default=get_value(entry_plan, "target_1"),
+        )
+    )
+
+    target_2 = finite_float(
+        get_value(
+            risk,
+            "target_2",
+            default=get_value(entry_plan, "target_2"),
+        )
+    )
+
+    target_3 = finite_float(
+        get_value(
+            risk,
+            "target_3",
+            default=get_value(entry_plan, "target_3"),
+        )
+    )
+
+    levels = (stop, entry, target_1, target_2, target_3)
+
+    if any(value is None or value <= 0 for value in levels):
+        raise IntegrationError(
+            f"{symbol}: incomplete or invalid trade levels; "
+            "signal will not be registered."
+        )
+
+    if not stop < entry < target_1 <= target_2 <= target_3:
+        raise IntegrationError(
+            f"{symbol}: invalid SL/Entry/Target ordering."
+        )
+
+    risk_percent = finite_float(
+        get_value(
+            risk,
+            "actual_risk_percent",
+            default=get_value(entry_plan, "risk_percent"),
+        )
+    )
+
+    if risk_percent is None or risk_percent <= 0:
+        raise IntegrationError(
+            f"{symbol}: invalid risk percentage."
+        )
+
+    trade_levels = models.TradeLevels(
+        entry_price=entry,
+        stop_loss=stop,
+        target_1=target_1,
+        target_2=target_2,
+        target_3=target_3,
+        risk_percent=risk_percent,
+        net_rr_1=finite_float(
+            get_value(risk, "net_rr_t1", "net_rr_1")
+        ),
+        net_rr_2=finite_float(
+            get_value(risk, "net_rr_t2", "net_rr_2")
+        ),
+        net_rr_3=finite_float(
+            get_value(risk, "net_rr_t3", "net_rr_3")
+        ),
+    )
+
+    layer_mapping = (
+        ("btc_market_regime", "btc_market_regime"),
+        ("technical_structure", "technical"),
+        ("volume_momentum", "volume"),
+        ("liquidity_order_flow", "liquidity"),
+        ("entry_quality", "entry_quality"),
+        ("risk_reward", "risk_reward"),
+        ("fundamental_onchain", "fundamental"),
+    )
+
+    original_layers = original.get(
+        "layer_scores",
+        {},
+    )
+
+    layer_objects = []
+    model_layer_values = {}
+
+    for model_name, source_name in layer_mapping:
+
+        value = finite_float(
+            original_layers.get(source_name)
+        )
+
+        if value is None:
+            # BTC regime score must come from scoring output.
+            value = finite_float(
+                get_value(
+                    scoring,
+                    model_name,
+                    default=None,
+                )
+            )
+
+        if value is None:
+            raise IntegrationError(
+                f"{symbol}: missing score layer '{model_name}'."
+            )
+
+        if not 0 <= value <= 100:
+            raise IntegrationError(
+                f"{symbol}: score layer '{model_name}' "
+                "is outside 0-100."
+            )
+
+        model_layer_values[model_name] = value
+
+        layer_objects.append(
+            models.LayerScore(
+                name=model_name,
+                weight=1.0,
+                score=value,
+                reasons=[],
+            )
+        )
+
+    signal_score = models.SignalScore(
+        btc_market_regime=model_layer_values["btc_market_regime"],
+        technical_structure=model_layer_values["technical_structure"],
+        volume_momentum=model_layer_values["volume_momentum"],
+        liquidity_order_flow=model_layer_values["liquidity_order_flow"],
+        entry_quality=model_layer_values["entry_quality"],
+        risk_reward=model_layer_values["risk_reward"],
+        fundamental_onchain=model_layer_values["fundamental_onchain"],
+        layers=layer_objects,
+    )
+
+    timeframe = str(
+        get_value(
+            entry_plan,
+            "timeframe",
+            default="15m",
+        )
+    )
+
+    strategy_name = (
+        "SCALP"
+        if timeframe in ("5m", "15m")
+        else "SWING"
+    )
+
+    strategy = getattr(
+        models.StrategyType,
+        strategy_name,
+        None,
+    )
+
+    if strategy is None:
+        raise IntegrationError(
+            f"models.py does not support strategy {strategy_name}."
+        )
+
+    signal_type = (
+        models.SignalType.EXCELLENT_BUY
+        if classification == "EXCELLENT BUY"
+        else models.SignalType.STRONG_BUY
+    )
+
+    regime_value = enum_value(
+        get_value(
+            original.get("btc_regime", {}),
+            "regime",
+            "market_regime",
+            default="UNKNOWN",
+        )
+    )
+
+    market_regime = getattr(
+        models.MarketRegime,
+        regime_value,
+        models.MarketRegime.UNKNOWN,
+    )
+
+    now = datetime.now(timezone.utc)
+
+    return models.TradingSignal(
+        signal_id=str(uuid.uuid4()),
+        symbol=symbol,
+        strategy=strategy,
+        signal_type=signal_type,
+        score=signal_score,
+        trade_levels=trade_levels,
+        timeframe=timeframe,
+        status=models.SignalStatus.PENDING,
+        market_regime=market_regime,
+        created_at=now,
+        expires_at=now + timedelta(hours=24),
+        reasons=as_list(
+            get_value(
+                ranked_signal,
+                "reasons",
+                default=[],
+            )
+        ),
+        warnings=[],
+    )
 
 
 # =========================================================
@@ -1443,6 +1964,13 @@ def create_scanner(handlers: PipelineHandlers):
             f"Original error: {exc}"
         ) from exc
 
+    if not callable(
+        getattr(scanner, "scan_once", None)
+    ):
+        raise IntegrationError(
+            "Scanner does not expose the required scan_once() method."
+        )
+
     return scanner
 
 
@@ -1456,6 +1984,7 @@ class V4Application:
 
         self.config = load_runtime_config()
         self.engines = EngineContainer()
+        self.handlers = None
 
     def initialize(self):
 
@@ -1471,13 +2000,13 @@ class V4Application:
 
         self.engines.initialize()
 
-        handlers = PipelineHandlers(
+        self.handlers = PipelineHandlers(
             self.engines,
             self.config,
         )
 
         self.engines.scanner = create_scanner(
-            handlers
+            self.handlers
         )
 
         logger.info(
@@ -1608,6 +2137,97 @@ class V4Application:
             return 0
 
     # -----------------------------------------------------
+    # Register Complete Signals
+    # -----------------------------------------------------
+
+    def register_tracker_signals(
+        self,
+        ranked_signals: list,
+    ) -> int:
+
+        registered = 0
+
+        adapter = self.engines.signal_tracker_adapter
+
+        if adapter is None:
+            logger.error(
+                "SignalTrackerAdapter unavailable."
+            )
+            return 0
+
+        register_method = getattr(
+            adapter,
+            "register_signal",
+            None,
+        )
+
+        if not callable(register_method):
+            logger.error(
+                "SignalTrackerAdapter.register_signal() unavailable."
+            )
+            return 0
+
+        for ranked_signal in ranked_signals:
+
+            symbol = symbol_of(ranked_signal)
+
+            original = self.handlers.ranked_candidate_map.get(
+                symbol
+            )
+
+            if original is None:
+                logger.warning(
+                    "%s: original validated candidate not found; "
+                    "tracker registration skipped.",
+                    symbol,
+                )
+                continue
+
+            try:
+                trading_signal = create_trading_signal(
+                    ranked_signal,
+                    original,
+                )
+
+                result = register_method(
+                    trading_signal
+                )
+
+                success = (
+                    isinstance(result, dict)
+                    and result.get("success") is True
+                )
+
+                if success:
+                    registered += 1
+
+                    logger.info(
+                        "%s: complete TradingSignal registered.",
+                        symbol,
+                    )
+
+                else:
+                    logger.warning(
+                        "%s: tracker registration not confirmed: %s",
+                        symbol,
+                        result,
+                    )
+
+            except Exception:
+                logger.exception(
+                    "%s: tracker registration failed.",
+                    symbol,
+                )
+
+        logger.info(
+            "Tracker registration completed: %d/%d",
+            registered,
+            len(ranked_signals),
+        )
+
+        return registered
+
+    # -----------------------------------------------------
     # Run Scanner
     # -----------------------------------------------------
 
@@ -1618,17 +2238,8 @@ class V4Application:
                 "Scanner has not been initialized."
             )
 
-        run_method = resolve_method(
-            self.engines.scanner,
-            (
-                "run",
-                "execute",
-                "scan",
-            ),
-            "Scanner",
-        )
-
-        result = run_method()
+        # The supplied Scanner interface uses scan_once().
+        result = self.engines.scanner.scan_once()
 
         if result is None:
             logger.warning(
@@ -1636,16 +2247,34 @@ class V4Application:
             )
             return None
 
+        success = get_value(
+            result,
+            "success",
+            default=False,
+        )
+
+        status = get_value(
+            result,
+            "status",
+            default="UNKNOWN",
+        )
+
+        if success is not True:
+            logger.error(
+                "Scanner reported unsuccessful execution. Status: %s",
+                status,
+            )
+            return result
+
+        # ScannerResult exposes final_signals.
         signals = as_list(
             get_value(
                 result,
-                "ranked_signals",
-                "signals",
+                "final_signals",
                 default=[],
             )
         )
 
-        # Final safety filter before notification.
         safe_signals = [
             signal
             for signal in signals
@@ -1657,12 +2286,20 @@ class V4Application:
         ]
 
         logger.info(
-            "Scanner run completed. "
+            "Scanner run completed. Status: %s | "
             "Approved Spot BUY signals: %d",
+            status,
             len(safe_signals),
         )
 
         if safe_signals:
+
+            # Register full TradingSignal objects separately.
+            self.register_tracker_signals(
+                safe_signals
+            )
+
+            # Telegram continues to receive RankedSignal objects.
             self.send_telegram_notifications(
                 safe_signals
             )
