@@ -7,7 +7,6 @@ import pytest
 from pipeline_adapters import (
     PipelineAdapter,
     PipelineServices,
-    PipelineAdapterError,
     extract_ranked_collection,
 )
 
@@ -45,6 +44,7 @@ class MockRankingResult:
 # ---------------------------------------------------------
 
 class MockRanker:
+
     def __init__(self, signals):
         self.signals = signals
         self.received_candidates = None
@@ -97,16 +97,55 @@ def make_services(ranker, max_signals=3):
     )
 
 
+# ---------------------------------------------------------
+# REALISTIC VALIDATED CANDIDATE FIXTURE
+# ---------------------------------------------------------
+
 def make_candidate(
     symbol="BTCUSDT",
     direction="BUY",
     approved=True,
 ):
+
+    validation = {
+        "approved": approved,
+    }
+
     return {
         "symbol": symbol,
         "direction": direction,
-        "validation": {
-            "approved": approved,
+
+        # Adapter requires validation_result.
+        "validation_result": validation,
+
+        # Preserve validation alias for candidate checks.
+        "validation": validation,
+
+        # Adapter requires approved risk result.
+        "risk_result": {
+            "approved": True,
+            "net_rr_t2": 2.0,
+            "risk_percent": 1.0,
+        },
+
+        # Scoring output from previous pipeline stage.
+        "scoring": {
+            "total_score": 85,
+        },
+
+        # Entry output from previous pipeline stage.
+        "entry_plan": {
+            "valid": True,
+            "entry_price": 100.0,
+            "stop_loss": 98.0,
+            "target_1": 104.0,
+        },
+
+        # Analysis output must contain liquidity.
+        "analysis": {
+            "liquidity": {
+                "score": 85,
+            },
         },
     }
 
@@ -180,7 +219,10 @@ def test_strong_buy_is_accepted():
     })
 
     assert len(result["ranked_signals"]) == 1
-    assert result["ranked_signals"][0].classification == "STRONG BUY"
+    assert (
+        result["ranked_signals"][0].classification
+        == "STRONG BUY"
+    )
 
 
 # ---------------------------------------------------------
@@ -204,7 +246,10 @@ def test_excellent_buy_is_accepted():
     })
 
     assert len(result["ranked_signals"]) == 1
-    assert result["ranked_signals"][0].classification == "EXCELLENT BUY"
+    assert (
+        result["ranked_signals"][0].classification
+        == "EXCELLENT BUY"
+    )
 
 
 # ---------------------------------------------------------
@@ -235,10 +280,8 @@ def test_sell_candidate_rejected():
 
 def test_missing_direction_rejected():
 
-    candidate = {
-        "symbol": "BTCUSDT",
-        "validation": {"approved": True},
-    }
+    candidate = make_candidate("BTCUSDT")
+    candidate.pop("direction")
 
     ranker = MockRanker([])
     adapter = make_adapter(ranker)
