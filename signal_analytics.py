@@ -2,15 +2,16 @@
 """
 File: signal_analytics.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.1
+Version: 4.1.0
 
 Purpose:
-- Analyze signal_history.json.
+- Analyze the canonical signal history file.
 - Generate 24-hour and all-time performance statistics.
 - Calculate entry-touch, target and stop-loss rates.
 - Separate decisive outcomes from unresolved/expired signals.
 - Group results by symbol, timeframe and strategy.
 - Save analytics using atomic JSON writes and backups.
+- Use canonical project paths shared with signal_tracker.py.
 
 Important:
 - Entry touch is not an actual trade fill.
@@ -19,6 +20,7 @@ Important:
 - No Futures. No Margin. No order execution.
 - Analytics snapshot uses history updated_at by default.
 - No silent current-time fallback.
+- Source history is read-only.
 """
 
 from __future__ import annotations
@@ -35,10 +37,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from canonical_paths import (
+    CanonicalPathError,
+    get_canonical_data_paths,
+)
+
 
 LOGGER = logging.getLogger(__name__)
 
-FILE_VERSION = "4.0.1"
+FILE_VERSION = "4.1.0"
 SCHEMA_VERSION = 1
 
 DECISIVE_OUTCOMES = {
@@ -72,39 +79,54 @@ class SignalAnalytics:
     Default output:
         signal_analytics.json
 
+    Paths are resolved through canonical_paths.py.
+
+    Path precedence:
+        1. Explicit constructor argument.
+        2. Environment variable.
+        3. Canonical project-root default.
+
     The source history is never modified.
     """
 
     def __init__(
         self,
-        history_file: Optional[str] = None,
-        output_file: Optional[str] = None,
+        history_file: Optional[str | Path] = None,
+        output_file: Optional[str | Path] = None,
         window_hours: int = 24,
+        project_root: Optional[Path] = None,
     ):
-        self.history_file = Path(
-            history_file
-            or os.getenv(
-                "SIGNAL_HISTORY_FILE",
-                "signal_history.json",
+        try:
+            canonical_paths = get_canonical_data_paths(
+                project_root=project_root,
+                history_file=history_file,
+                analytics_file=output_file,
             )
+
+        except CanonicalPathError as exc:
+            raise AnalyticsError(
+                f"Invalid canonical data paths: {exc}"
+            ) from exc
+
+        self.project_root = canonical_paths.project_root
+
+        self.history_file = canonical_paths.history_file
+
+        self.output_file = canonical_paths.analytics_file
+
+        self.backup_file = (
+            canonical_paths.analytics_backup_file
         )
 
-        self.output_file = Path(
-            output_file
-            or os.getenv(
-                "SIGNAL_ANALYTICS_FILE",
-                "signal_analytics.json",
+        try:
+            self.window_hours = max(
+                1,
+                int(window_hours),
             )
-        )
-
-        self.backup_file = self.output_file.with_suffix(
-            self.output_file.suffix + ".bak"
-        )
-
-        self.window_hours = max(
-            1,
-            int(window_hours),
-        )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AnalyticsError(
+                "window_hours must be a valid integer."
+            ) from exc
 
     # --------------------------------------------------
     # TIME
@@ -112,6 +134,12 @@ class SignalAnalytics:
 
     @staticmethod
     def _now() -> datetime:
+        """
+        Return current UTC time.
+
+        This helper is retained for backward compatibility.
+        It is not used as an automatic report snapshot fallback.
+        """
         return datetime.now(timezone.utc)
 
     @staticmethod
@@ -867,15 +895,26 @@ class SignalAnalytics:
 # ------------------------------------------------------
 
 def run_analytics(
-    history_file: str = "signal_history.json",
-    output_file: str = "signal_analytics.json",
+    history_file: Optional[str | Path] = None,
+    output_file: Optional[str | Path] = None,
     window_hours: int = 24,
+    project_root: Optional[Path] = None,
 ) -> dict[str, Any]:
+    """
+    Run analytics using canonical paths.
+
+    Explicit paths override environment variables.
+    If paths are omitted, canonical environment/default
+    configuration is used.
+
+    Existing positional calls remain compatible.
+    """
 
     engine = SignalAnalytics(
         history_file=history_file,
         output_file=output_file,
         window_hours=window_hours,
+        project_root=project_root,
     )
 
     return engine.run()
