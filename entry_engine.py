@@ -2,16 +2,16 @@
 """
 File: entry_engine.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.1
-Formula Version: 4.0.1
+Version: 4.0.2
+Formula Version: 4.0.2
 Python: 3.11+
 
 Purpose:
 - Generate Spot BUY entry plans for SCALP and SWING.
 - Use closed candles only.
 - Calculate EMA20, EMA50, ATR and market structure.
-- Build entry zones, stop loss and T1/T2/T3.
-- Calculate risk and reward/risk ratios.
+- Build entry zones, stop loss and fee/slippage-aware T1/T2/T3.
+- Calculate risk and NET reward/risk ratios.
 - Provide a stable EntryPlan interface for RiskManager.
 
 Dependencies:
@@ -21,6 +21,7 @@ Important:
 - This module does NOT execute trades.
 - This module does NOT use Futures or Margin.
 - Input candles should be Binance Spot candles.
+- Targets account for entry/exit fees and slippage.
 """
 
 from __future__ import annotations
@@ -85,7 +86,7 @@ class EntryPlan:
 # ============================================================
 
 class EntryEngine:
-    VERSION = "4.0.1"
+    VERSION = "4.0.2"
 
     MIN_CANDLES = 50
     EMA_FAST = 20
@@ -97,8 +98,16 @@ class EntryEngine:
     MIN_STOP_PERCENT = 0.25
     MAX_STOP_PERCENT = 5.00
 
-    # Target distances are based on initial price risk.
+    # Desired NET reward/risk ratios.
     TARGET_R_MULTIPLIERS = (1.0, 1.5, 2.0)
+
+    # Must match RiskManager defaults.
+    DEFAULT_FEE_RATE = 0.001
+    DEFAULT_SLIPPAGE_RATE = 0.001
+
+    # Reject implausible or unsafe configuration values.
+    MAX_FEE_RATE = 0.05
+    MAX_SLIPPAGE_RATE = 0.05
 
     # ATR-based stop distance.
     SCALP_ATR_MULTIPLIER = 1.30
@@ -127,12 +136,24 @@ class EntryEngine:
         technical: Optional[Any] = None,
         structure: Optional[Any] = None,
         timeframe: str = "15m",
+        fee_rate: float = DEFAULT_FEE_RATE,
+        slippage_rate: float = DEFAULT_SLIPPAGE_RATE,
     ) -> EntryPlan:
 
         symbol = str(symbol or "").upper().strip()
         timeframe = str(timeframe or "15m").lower().strip()
 
         price = self._safe_float(current_price)
+        fee = self._safe_float(fee_rate)
+        slippage = self._safe_float(slippage_rate)
+
+        if not self._valid_execution_rates(fee, slippage):
+            return self._invalid_plan(
+                symbol,
+                timeframe,
+                price,
+                "Fee অথবা Slippage Rate সঠিক সীমার মধ্যে নেই",
+            )
 
         if not symbol.endswith("USDT"):
             return self._invalid_plan(
@@ -156,8 +177,10 @@ class EntryEngine:
 
         if len(parsed) < self.MIN_CANDLES:
             return self._invalid_plan(
-                symbol, timeframe, price,
-                f"পর্যাপ্ত Candle নেই: প্রয়োজন {self.MIN_CANDLES}, পাওয়া {len(parsed)}"
+                symbol,
+                timeframe,
+                price,
+                f"পর্যাপ্ত Candle নেই: প্রয়োজন {self.MIN_CANDLES}, পাওয়া {len(parsed)}",
             )
 
         closes = [c["close"] for c in parsed]
@@ -197,11 +220,183 @@ class EntryEngine:
             candles=parsed,
             technical=technical,
             structure=structure,
+            fee_rate=fee,
+            slippage_rate=slippage,
         )
 
     def evaluate(self, *args: Any, **kwargs: Any) -> EntryPlan:
         """Compatibility alias."""
         return self.analyze(*args, **kwargs)
+
+    # --------------------------------------------------------
+    # EXECUTION COST VALIDATION
+    # --------------------------------------------------------
+
+    @classmethod
+    def _valid_execution_rates(
+        cls,
+        fee_rate: float,
+        slippage_rate: float,
+    ) -> bool:
+        """
+        Validate fee and slippage rates.
+
+        Accepted range:
+            0 <= rate < 0.05
+
+        Both values must be finite.
+        """
+
+        if not isfinite(fee_rate) or not isfinite(slippage_rate):
+            return False
+
+        if not (0.0 <= fee_rate < cls.MAX_FEE_RATE):
+            return False
+
+        if not (0.0 <= slippage_rate < cls.MAX_SLIPPAGE_RATE):
+            return False
+
+        return True
+
+    @staticmethod
+    def _calculate_net_target_price(
+        entry_price: float,
+        stop_loss: float,
+        desired_net_rr: float,
+        fee_rate: float,
+        slippage_rate: float,
+    ) -> float:
+        """
+        Calculate target price for a desired NET reward/risk ratio.
+
+        Entry execution:
+            entry * (1 + slippage)
+
+        Entry cost per unit:
+            entry * (1 + slippage) * (1 + fee)
+
+        Stop execution:
+            stop * (1 - slippage)
+
+        Stop proceeds per unit:
+            stop * (1 - slippage) * (1 - fee)
+
+        Loss per unit:
+            entry cost - stop proceeds
+
+        Target proceeds per unit:
+            target * (1 - slippage) * (1 - fee)
+
+        Desired Net R:R:
+            net target profit / actual net stop loss
+        """
+
+        values = (
+            entry_price,
+            stop_loss,
+            desired_net_rr,
+            fee_rate,
+            slippage_rate,
+        )
+
+        if not all(isfinite(value) for value in values):
+            raise ValueError("Non-finite target calculation input")
+
+        if entry_price <= 0:
+            raise ValueError("Entry price must be positive")
+
+        if stop_loss <= 0 or stop_loss >= entry_price:
+            raise ValueError("Stop loss must be below entry price")
+
+        if desired_net_rr <= 0:
+            raise ValueError("Desired Net R:R must be positive")
+
+        if not EntryEngine._valid_execution_rates(
+            fee_rate,
+            slippage_rate,
+        ):
+            raise ValueError("Invalid fee or slippage rate")
+
+        entry_cost_per_unit = (
+            entry_price
+            * (1.0 + slippage_rate)
+            * (1.0 + fee_rate)
+        )
+
+        stop_proceeds_per_unit = (
+            stop_loss
+            * (1.0 - slippage_rate)
+            * (1.0 - fee_rate)
+        )
+
+        loss_per_unit = (
+            entry_cost_per_unit - stop_proceeds_per_unit
+        )
+
+        target_execution_factor = (
+            (1.0 - slippage_rate)
+            * (1.0 - fee_rate)
+        )
+
+        if loss_per_unit <= 0:
+            raise ValueError("Calculated net risk is not positive")
+
+        if target_execution_factor <= 0:
+            raise ValueError("Invalid target execution factor")
+
+        target_price = (
+            entry_cost_per_unit
+            + desired_net_rr * loss_per_unit
+        ) / target_execution_factor
+
+        if not isfinite(target_price) or target_price <= entry_price:
+            raise ValueError("Calculated target price is invalid")
+
+        return target_price
+
+    @staticmethod
+    def _calculate_net_rr(
+        entry_price: float,
+        stop_loss: float,
+        target_price: float,
+        fee_rate: float,
+        slippage_rate: float,
+    ) -> float:
+        """Calculate NET R:R using the RiskManager execution-cost model."""
+
+        entry_cost_per_unit = (
+            entry_price
+            * (1.0 + slippage_rate)
+            * (1.0 + fee_rate)
+        )
+
+        stop_proceeds_per_unit = (
+            stop_loss
+            * (1.0 - slippage_rate)
+            * (1.0 - fee_rate)
+        )
+
+        target_proceeds_per_unit = (
+            target_price
+            * (1.0 - slippage_rate)
+            * (1.0 - fee_rate)
+        )
+
+        actual_risk = (
+            entry_cost_per_unit - stop_proceeds_per_unit
+        )
+
+        net_profit = (
+            target_proceeds_per_unit - entry_cost_per_unit
+        )
+
+        if actual_risk <= 0:
+            raise ValueError("Net risk must be positive")
+
+        if not isfinite(net_profit) or not isfinite(actual_risk):
+            raise ValueError("Net R:R calculation is not finite")
+
+        return net_profit / actual_risk
 
     # --------------------------------------------------------
     # PLAN GENERATION
@@ -221,6 +416,8 @@ class EntryEngine:
         candles: List[Dict[str, float]],
         technical: Optional[Any],
         structure: Optional[Any],
+        fee_rate: float,
+        slippage_rate: float,
     ) -> EntryPlan:
 
         reasons: List[str] = []
@@ -388,24 +585,90 @@ class EntryEngine:
             )
 
         # ----------------------------------------------------
-        # TARGETS
+        # FEE / SLIPPAGE-AWARE TARGETS
         # ----------------------------------------------------
 
-        target_1 = entry_price + (
-            stop_distance * self.TARGET_R_MULTIPLIERS[0]
-        )
+        try:
+            target_1 = self._calculate_net_target_price(
+                entry_price=entry_price,
+                stop_loss=stop_loss,
+                desired_net_rr=self.TARGET_R_MULTIPLIERS[0],
+                fee_rate=fee_rate,
+                slippage_rate=slippage_rate,
+            )
 
-        target_2 = entry_price + (
-            stop_distance * self.TARGET_R_MULTIPLIERS[1]
-        )
+            target_2 = self._calculate_net_target_price(
+                entry_price=entry_price,
+                stop_loss=stop_loss,
+                desired_net_rr=self.TARGET_R_MULTIPLIERS[1],
+                fee_rate=fee_rate,
+                slippage_rate=slippage_rate,
+            )
 
-        target_3 = entry_price + (
-            stop_distance * self.TARGET_R_MULTIPLIERS[2]
-        )
+            target_3 = self._calculate_net_target_price(
+                entry_price=entry_price,
+                stop_loss=stop_loss,
+                desired_net_rr=self.TARGET_R_MULTIPLIERS[2],
+                fee_rate=fee_rate,
+                slippage_rate=slippage_rate,
+            )
 
-        rr1 = (target_1 - entry_price) / stop_distance
-        rr2 = (target_2 - entry_price) / stop_distance
-        rr3 = (target_3 - entry_price) / stop_distance
+            rr1 = self._calculate_net_rr(
+                entry_price,
+                stop_loss,
+                target_1,
+                fee_rate,
+                slippage_rate,
+            )
+
+            rr2 = self._calculate_net_rr(
+                entry_price,
+                stop_loss,
+                target_2,
+                fee_rate,
+                slippage_rate,
+            )
+
+            rr3 = self._calculate_net_rr(
+                entry_price,
+                stop_loss,
+                target_3,
+                fee_rate,
+                slippage_rate,
+            )
+
+        except (ValueError, ArithmeticError, OverflowError):
+            return self._invalid_plan(
+                symbol,
+                timeframe,
+                price,
+                "Fee/Slippage-aware Target হিসাব করা যায়নি",
+                ema20=ema20,
+                ema50=ema50,
+                atr=atr,
+                atr_percent=atr_percent,
+                support=support,
+                resistance=resistance,
+            )
+
+        if not (
+            entry_price < target_1 < target_2 < target_3
+            and rr1 > 0
+            and rr2 > rr1
+            and rr3 > rr2
+        ):
+            return self._invalid_plan(
+                symbol,
+                timeframe,
+                price,
+                "Target Price অথবা Net R:R ক্রম সঠিক নয়",
+                ema20=ema20,
+                ema50=ema50,
+                atr=atr,
+                atr_percent=atr_percent,
+                support=support,
+                resistance=resistance,
+            )
 
         # ----------------------------------------------------
         # ENTRY QUALITY
@@ -455,7 +718,6 @@ class EntryEngine:
                     reasons.append("RSI BUY-এর জন্য গ্রহণযোগ্য")
                 elif rsi > 75:
                     warnings.append("RSI অতিরিক্ত উচ্চ")
-
                 elif rsi < 35:
                     warnings.append("RSI দুর্বল; Momentum যাচাই প্রয়োজন")
 
