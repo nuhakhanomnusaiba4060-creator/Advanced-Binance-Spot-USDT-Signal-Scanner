@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 from decimal import Decimal, ROUND_DOWN
+from math import isfinite
 from typing import Any, Optional
 
 
@@ -112,6 +113,10 @@ class RiskManager:
     DEFAULT_FEE_RATE = 0.001
     DEFAULT_SLIPPAGE_RATE = 0.001
 
+    # Keep execution-rate limits consistent with EntryEngine.
+    MAX_FEE_RATE = 0.05
+    MAX_SLIPPAGE_RATE = 0.05
+
     DEFAULT_MINIMUM_NET_RR = 1.5
     DEFAULT_MIN_NOTIONAL_USDT = 5.0
 
@@ -132,6 +137,12 @@ class RiskManager:
         self.slippage_rate = self._positive_or_zero(
             slippage_rate, "slippage_rate"
         )
+
+        self._validate_execution_rates(
+            self.fee_rate,
+            self.slippage_rate,
+        )
+
         self.minimum_net_rr = self._positive(
             minimum_net_rr, "minimum_net_rr"
         )
@@ -180,7 +191,9 @@ class RiskManager:
         symbol = str(symbol or "UNKNOWN").upper()
 
         try:
-            capital = self._positive(capital_usdt, "capital_usdt")
+            capital = self._positive(
+                capital_usdt, "capital_usdt"
+            )
 
             requested_risk = (
                 self.DEFAULT_RISK_PERCENT
@@ -209,6 +222,8 @@ class RiskManager:
                     slippage_rate, "slippage_rate"
                 )
             )
+
+            self._validate_execution_rates(fee, slippage)
 
             minimum_notional = (
                 self.min_notional_usdt
@@ -265,9 +280,13 @@ class RiskManager:
             buy_execution = entry * (1.0 + slippage)
             stop_execution = stop * (1.0 - slippage)
 
-            if stop_execution <= 0:
+            if (
+                not isfinite(buy_execution)
+                or not isfinite(stop_execution)
+                or stop_execution <= 0
+            ):
                 return self._rejected(
-                    symbol, "Invalid stop execution price."
+                    symbol, "Invalid execution price."
                 )
 
             # Entry cost per unit includes the entry fee.
@@ -282,7 +301,12 @@ class RiskManager:
                 entry_cost_per_unit - stop_proceeds_per_unit
             )
 
-            if loss_per_unit <= self.EPSILON:
+            if (
+                not isfinite(entry_cost_per_unit)
+                or not isfinite(stop_proceeds_per_unit)
+                or not isfinite(loss_per_unit)
+                or loss_per_unit <= self.EPSILON
+            ):
                 return self._rejected(
                     symbol, "Calculated risk per unit is invalid."
                 )
@@ -291,6 +315,14 @@ class RiskManager:
             allocation_budget = (
                 capital * (requested_allocation / 100.0)
             )
+
+            if (
+                not isfinite(risk_budget)
+                or not isfinite(allocation_budget)
+            ):
+                return self._rejected(
+                    symbol, "Risk or allocation budget is invalid."
+                )
 
             quantity_by_risk = risk_budget / loss_per_unit
             quantity_by_allocation = (
@@ -302,10 +334,18 @@ class RiskManager:
                 quantity_by_allocation
             )
 
+            if not isfinite(quantity) or quantity <= 0:
+                return self._rejected(
+                    symbol, "Calculated quantity is invalid."
+                )
+
             # Apply Binance LOT_SIZE stepSize when supplied.
             if step_size is not None:
+                valid_step_size = self._positive(
+                    step_size, "step_size"
+                )
                 quantity = self._floor_to_step(
-                    quantity, step_size
+                    quantity, valid_step_size
                 )
 
             if min_quantity is not None:
@@ -318,13 +358,21 @@ class RiskManager:
                         "Position quantity is below exchange minimum."
                     )
 
-            if quantity <= 0:
+            if not isfinite(quantity) or quantity <= 0:
                 return self._rejected(
-                    symbol, "Calculated quantity is zero."
+                    symbol, "Calculated quantity is zero or invalid."
                 )
 
             position_value = quantity * entry
             entry_cost = quantity * entry_cost_per_unit
+
+            if (
+                not isfinite(position_value)
+                or not isfinite(entry_cost)
+            ):
+                return self._rejected(
+                    symbol, "Position value calculation is invalid."
+                )
 
             if position_value < minimum_notional:
                 return self._rejected(
@@ -342,6 +390,11 @@ class RiskManager:
             net_rrs = []
 
             actual_risk = quantity * loss_per_unit
+
+            if not isfinite(actual_risk) or actual_risk <= 0:
+                return self._rejected(
+                    symbol, "Actual risk calculation is invalid."
+                )
 
             for target in target_prices:
                 if target is None:
@@ -381,6 +434,23 @@ class RiskManager:
                     if actual_risk > 0 else 0.0
                 )
 
+                calculated_values = (
+                    target_execution,
+                    exit_fee,
+                    target_proceeds,
+                    net_profit,
+                    gross_profit,
+                    gross_risk,
+                    gross_rr,
+                    net_rr,
+                )
+
+                if not all(isfinite(value) for value in calculated_values):
+                    return self._rejected(
+                        symbol,
+                        "Target execution calculation is not finite."
+                    )
+
                 exit_fees.append(exit_fee)
                 net_profits.append(net_profit)
                 gross_rrs.append(gross_rr)
@@ -397,6 +467,15 @@ class RiskManager:
             stop_exit_fee = (
                 quantity * stop_exit * fee
             )
+
+            if not all(isfinite(value) for value in (
+                actual_risk_percent,
+                actual_allocation_percent,
+                stop_exit_fee,
+            )):
+                return self._rejected(
+                    symbol, "Final risk metrics are not finite."
+                )
 
             # Final safety checks.
             if actual_risk_percent > requested_risk + 1e-8:
@@ -461,7 +540,7 @@ class RiskManager:
                 slippage_rate=slippage,
             )
 
-        except (TypeError, ValueError, ArithmeticError) as exc:
+        except (TypeError, ValueError, ArithmeticError, OverflowError) as exc:
             return self._rejected(
                 symbol,
                 f"Risk calculation failed: {exc}"
@@ -474,6 +553,27 @@ class RiskManager:
     # ---------------------------------------------------------
     # Helpers
     # ---------------------------------------------------------
+
+    @classmethod
+    def _validate_execution_rates(
+        cls,
+        fee_rate: float,
+        slippage_rate: float,
+    ) -> None:
+        if not isfinite(fee_rate) or not isfinite(slippage_rate):
+            raise ValueError(
+                "Fee and slippage rates must be finite numbers."
+            )
+
+        if not (0.0 <= fee_rate < cls.MAX_FEE_RATE):
+            raise ValueError(
+                "Fee rate must be >= 0 and < 0.05."
+            )
+
+        if not (0.0 <= slippage_rate < cls.MAX_SLIPPAGE_RATE):
+            raise ValueError(
+                "Slippage rate must be >= 0 and < 0.05."
+            )
 
     def _rejected(self, symbol: str, reason: str) -> RiskResult:
         return RiskResult(
@@ -508,10 +608,10 @@ class RiskManager:
 
             try:
                 number = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
 
-            if number > 0:
+            if isfinite(number) and number > 0:
                 return number
 
         if required:
@@ -521,19 +621,33 @@ class RiskManager:
 
     @staticmethod
     def _positive(value: Any, name: str) -> float:
-        number = float(value)
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"{name} must be a valid finite number."
+            ) from exc
 
-        if number <= 0:
-            raise ValueError(f"{name} must be greater than zero.")
+        if not isfinite(number) or number <= 0:
+            raise ValueError(
+                f"{name} must be a positive finite number."
+            )
 
         return number
 
     @staticmethod
     def _positive_or_zero(value: Any, name: str) -> float:
-        number = float(value)
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"{name} must be a valid finite number."
+            ) from exc
 
-        if number < 0:
-            raise ValueError(f"{name} cannot be negative.")
+        if not isfinite(number) or number < 0:
+            raise ValueError(
+                f"{name} must be a non-negative finite number."
+            )
 
         return number
 
@@ -543,11 +657,14 @@ class RiskManager:
         step_size: float,
     ) -> float:
 
+        if not isfinite(quantity) or quantity <= 0:
+            raise ValueError("quantity must be positive and finite.")
+
+        if not isfinite(step_size) or step_size <= 0:
+            raise ValueError("step_size must be positive and finite.")
+
         step = Decimal(str(step_size))
         amount = Decimal(str(quantity))
-
-        if step <= 0:
-            raise ValueError("step_size must be greater than zero.")
 
         rounded = (
             (amount / step).to_integral_value(
@@ -555,4 +672,19 @@ class RiskManager:
             ) * step
         )
 
-        return float(rounded)
+        result = float(rounded)
+
+        if not isfinite(result):
+            raise ValueError("Rounded quantity is not finite.")
+
+        return result
+        
+
+# =========================================================
+# MODULE EXPORTS
+# =========================================================
+
+__all__ = [
+    "RiskResult",
+    "RiskManager",
+]
