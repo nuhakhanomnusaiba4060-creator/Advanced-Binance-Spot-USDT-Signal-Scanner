@@ -211,8 +211,19 @@ def test_new_signal_allowed_after_terminal_cooldown(tracker):
 
     assert tracker.cancel_signal(signal_id) is True
 
+    # Simulate a terminal signal completed seven hours ago.
+    completed_at = (
+        datetime.now(timezone.utc) - timedelta(hours=7)
+    ).isoformat()
+
+    with tracker._lock:
+        signal = tracker._find_signal(signal_id)
+        signal["completed_at"] = completed_at
+        signal["last_update_at"] = completed_at
+        tracker._save_history()
+
     later_signal = make_signal(
-        created + timedelta(hours=7),
+        datetime.now(timezone.utc),
     )
 
     second = tracker.register_signal(later_signal)
