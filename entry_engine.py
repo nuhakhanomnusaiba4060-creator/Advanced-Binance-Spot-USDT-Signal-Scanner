@@ -144,8 +144,20 @@ class EntryEngine:
         timeframe = str(timeframe or "15m").lower().strip()
 
         price = self._safe_float(current_price)
-        fee = self._safe_float(fee_rate)
-        slippage = self._safe_float(slippage_rate)
+
+        # IMPORTANT:
+        # Do not use _safe_float() for fee/slippage.
+        # Invalid values must be rejected, not silently converted to 0.
+        try:
+            fee = float(fee_rate)
+            slippage = float(slippage_rate)
+        except (TypeError, ValueError, OverflowError):
+            return self._invalid_plan(
+                symbol,
+                timeframe,
+                price,
+                "Fee অথবা Slippage Rate সংখ্যা হিসেবে গ্রহণযোগ্য নয়",
+            )
 
         if not self._valid_execution_rates(fee, slippage):
             return self._invalid_plan(
