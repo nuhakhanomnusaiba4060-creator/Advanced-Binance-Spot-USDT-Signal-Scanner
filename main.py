@@ -90,9 +90,19 @@ def is_approved_buy_signal(signal: Any) -> bool:
     symbol = symbol_of(signal)
     if not is_spot_usdt_symbol(symbol):
         return False
-    # Fail closed: absence of side/direction must never imply BUY.
-    side = enum_value(get_value(signal, "side", "direction", default=None))
-    if side not in ("BUY", "LONG"):
+    side_value = get_value(signal, "side", "direction", default=None)
+    side = enum_value(side_value)
+    if side_value is None:
+        # SignalRanker v4.0.1 returns RankedSignal without side/direction.
+        # BUY eligibility is established before ranking by the validated
+        # Spot-only pipeline; accept only that exact typed ranker output.
+        signal_type = type(signal)
+        if not (
+            signal_type.__name__ == "RankedSignal"
+            and signal_type.__module__ == "signal_ranker"
+        ):
+            return False
+    elif side not in ("BUY", "LONG"):
         return False
     classification = enum_value(get_value(signal, "classification", "signal_type", default=""))
     return classification in ("STRONG BUY", "EXCELLENT BUY", "STRONG_BUY", "EXCELLENT_BUY")
@@ -574,7 +584,13 @@ class PipelineHandlers:
                 "risk_reward": None,
                 "fundamental": get_value(item["fundamental"], "score", "fundamental_score"),
             }
-            built.append({**item, "market_normalized": market, "entry_plan": entry, "layer_scores": layer_scores})
+            built.append({
+                **item,
+                "btc_regime": context.get("btc_regime"),
+                "market_normalized": market,
+                "entry_plan": entry,
+                "layer_scores": layer_scores,
+            })
         return {"scored_candidates": built}
 
     def calculate_risk(self, context: dict) -> dict:
@@ -675,18 +691,38 @@ def create_trading_signal(ranked_signal: Any, original: dict):
         net_rr_2=finite_float(get_value(risk, "net_rr_t2", "net_rr_2")),
         net_rr_3=finite_float(get_value(risk, "net_rr_t3", "net_rr_3")),
     )
-    # Preserve model's established field names; source scores must be present.
-    source = original["layer_scores"]
-    score_fields = {
-        "btc_market_regime": source["btc_regime"],
-        "technical_structure": source["technical_structure"],
-        "volume_momentum": source["volume_momentum"],
-        "liquidity_order_flow": source["liquidity_orderflow"],
-        "entry_quality": source["entry_quality"],
-        "risk_reward": source["risk_reward"],
-        "fundamental_onchain": source["fundamental"],
+    # SignalScore stores weighted contributions (sum <= 100), not the raw
+    # normalized 0-100 layer inputs. Reuse the authoritative ScoringEngine
+    # output so the tracker total matches the scanner's approved score.
+    scoring = original.get("scoring")
+    weighted = get_value(scoring, "weighted_scores", default=None)
+    weights = get_value(scoring, "layer_weights", default=None)
+    if not isinstance(weighted, dict) or not isinstance(weights, dict):
+        raise IntegrationError(f"{symbol}: ScoringEngine weighted scores/weights are missing")
+
+    layer_mapping = {
+        "btc_market_regime": "btc_regime",
+        "technical_structure": "technical_structure",
+        "volume_momentum": "volume_momentum",
+        "liquidity_order_flow": "liquidity_orderflow",
+        "entry_quality": "entry_quality",
+        "risk_reward": "risk_reward",
+        "fundamental_onchain": "fundamental",
     }
-    layer_objects = [models.LayerScore(name=name, weight=1.0, score=value, reasons=[]) for name, value in score_fields.items()]
+    score_fields = {}
+    layer_objects = []
+    for model_name, engine_name in layer_mapping.items():
+        contribution = finite_float(weighted.get(engine_name))
+        weight = finite_float(weights.get(engine_name))
+        if contribution is None or weight is None or weight <= 0 or not 0 <= contribution <= weight:
+            raise IntegrationError(f"{symbol}: invalid weighted scoring value for {engine_name}")
+        score_fields[model_name] = contribution
+        layer_objects.append(models.LayerScore(
+            name=model_name,
+            weight=weight,
+            score=contribution,
+            reasons=[],
+        ))
     score = models.SignalScore(**score_fields, layers=layer_objects)
     timeframe = str(get_value(entry_plan, "timeframe", default="15m"))
     strategy_name = "SCALP" if timeframe in ("5m", "15m") else "SWING"
