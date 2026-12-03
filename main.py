@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-VERSION = "4.0.4"
+VERSION = "4.0.5"
 SYSTEM_NAME = "Binance Spot Smart Signal Scanner V4"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -591,10 +591,19 @@ class PipelineHandlers:
                 "entry_plan": entry,
                 "layer_scores": layer_scores,
             })
-        return {"scored_candidates": built}
+                # Scanner contract requires entry_plans; retain the legacy alias
+        # because calculate_risk consumes it within this application pipeline.
+        return {
+            "entry_plans": built,
+            "scored_candidates": built,
+        }
 
-    def calculate_risk(self, context: dict) -> dict:
-        output = []
+            # Scanner contract requires risk_results; retain the legacy alias
+        # because validate_signals consumes it within this application pipeline.
+        return {
+            "risk_results": output,
+            "risk_scored_candidates": output,
+        }
         for item in context.get("scored_candidates", []):
             symbol = item["symbol"]
             risk = self.e.risk_manager.calculate(
