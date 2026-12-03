@@ -44,7 +44,7 @@ LOGGER = logging.getLogger(__name__)
 FILE_VERSION = "4.2.1"
 SCHEMA_VERSION = 1
 
-DEFAULT_DUPLICATE_COOLDOWN_MINUTES = 360
+DEFAULT_SIGNAL_EXPIRY_HOURS = 48
 
 VALID_STATUSES = {
     "PENDING",
@@ -74,7 +74,7 @@ class SignalTracker:
     def __init__(
         self,
         history_file: Optional[str] = None,
-        expiry_hours: int = 24,
+        expiry_hours: int = DEFAULT_SIGNAL_EXPIRY_HOURS,
         max_history: int = 10000,
         project_root: Optional[Path] = None,
         duplicate_cooldown_minutes: int = (
