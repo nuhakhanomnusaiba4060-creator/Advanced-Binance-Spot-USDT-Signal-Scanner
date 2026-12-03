@@ -64,7 +64,12 @@ TERMINAL_STATUSES = {
     "CANCELLED",
 }
 
+# ---------------------------------------------------------------------------
+# Default Tracker Configuration
+# ---------------------------------------------------------------------------
 
+DEFAULT_DUPLICATE_COOLDOWN_MINUTES = 360
+DEFAULT_SIGNAL_EXPIRY_HOURS = 48
 class SignalTrackerError(Exception):
     """Base exception for signal tracking."""
 
