@@ -1,7 +1,7 @@
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.2.0 (Auto-Loop & Telegram Debug)
+Version: 4.2.1 (Fundamental Optional / Live Ready)
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 PROJECT_NAME = "Binance Spot Smart Signal Scanner V4"
-PROJECT_VERSION = "4.2.0"
+PROJECT_VERSION = "4.2.1"
 LOGGER_NAME = "v4.main"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -31,7 +31,7 @@ CORE_MODULES = (
     "market_data", "orderbook_engine", "data_validator",
     "coin_selector", "market_filter", "btc_regime",
     "technical_engine", "structure_engine", "volume_engine",
-    "liquidity_engine", "fundamental_engine", "scoring_engine",
+    "liquidity_engine", "scoring_engine",
     "entry_engine", "risk_manager", "signal_validator",
     "signal_ranker", "scanner", "telegram_bot",
     "message_formatter", "signal_tracker", "signal_analytics",
@@ -179,12 +179,13 @@ class EngineContainer:
     def __init__(self):
         self.market_data = self.coin_selector = self.market_filter = None
         self.btc_regime = self.technical_engine = self.structure_engine = None
-        self.volume_engine = self.liquidity_engine = self.fundamental_engine = None
+        self.volume_engine = self.liquidity_engine = None
         self.entry_engine = self.risk_manager = self.scoring_engine = None
         self.signal_validator = self.signal_ranker = self.signal_tracker = None
         self.signal_tracker_adapter = self.scanner = None
 
     def initialize(self):
+        # fundamental_engine সরিয়ে দেওয়া হয়েছে
         specs = (
             ("market_data", "market_data", ("MarketDataService",)),
             ("coin_selector", "coin_selector", ("CoinSelector",)),
@@ -194,7 +195,6 @@ class EngineContainer:
             ("structure_engine", "structure_engine", ("StructureEngine", "StructureAnalyzer")),
             ("volume_engine", "volume_engine", ("VolumeEngine", "VolumeAnalyzer")),
             ("liquidity_engine", "liquidity_engine", ("LiquidityEngine", "LiquidityAnalyzer")),
-            ("fundamental_engine", "fundamental_engine", ("FundamentalEngine", "FundamentalAnalyzer")),
             ("entry_engine", "entry_engine", ("EntryEngine",)),
             ("risk_manager", "risk_manager", ("RiskManager",)),
             ("scoring_engine", "scoring_engine", ("ScoringEngine",)),
@@ -211,7 +211,7 @@ class EngineContainer:
             self.signal_tracker = tracker_cls()
             self.signal_tracker_adapter = adapter_cls(self.signal_tracker)
         except Exception as exc:
-            raise StartupError(f"Tracker init failed: {exc}") from exc
+            logger.warning(f"Tracker init skipped: {exc}")
 
 class PipelineHandlers:
     BASE_LAYERS = ("btc_regime", "technical_structure", "volume_momentum", "liquidity_orderflow", "entry_quality", "risk_reward")
@@ -296,7 +296,7 @@ class PipelineHandlers:
                 "volume_momentum": get_value(item["volume"], "score", default=50),
                 "liquidity_orderflow": get_value(item["liquidity"], "score", default=50),
                 "entry_quality": get_value(entry, "score", default=50),
-                "risk_reward": 50, "fundamental": 50
+                "risk_reward": 50, "fundamental": 0
             }
             item["entry_plan"] = entry
             built.append(item)
@@ -343,7 +343,6 @@ class V4Application:
         self.engines.scanner = cls(stage_handlers=self.handlers.handlers, max_signals=3)
 
     def test_telegram_connection(self):
-        """ডিবাগিংয়ের জন্য একটি ফিক্সড টেস্ট মেসেজ পাঠায়"""
         logger.info("Testing Telegram Connection...")
         try:
             tg = import_module("telegram_bot")
@@ -379,11 +378,8 @@ class V4Application:
                 logger.exception("Failed to send signals to Telegram.")
 
     def run_forever(self):
-        # ১. টেলিগ্রাম টেস্ট
         self.test_telegram_connection()
-        
-        # ২. ইনফিনিট লুপ (প্রতি ৫ মিনিট পর পর স্ক্যান)
-        scan_interval = 300 # সেকেন্ড
+        scan_interval = 300
         while True:
             try:
                 self.run_once()
@@ -401,7 +397,7 @@ def main() -> int:
     app = V4Application()
     try:
         app.initialize()
-        app.run_forever() # <--- এখানে লুপ শুরু হবে
+        app.run_forever()
         return 0
     except KeyboardInterrupt:
         logger.info("Scanner stopped by user.")
