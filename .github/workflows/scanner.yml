@@ -1,10 +1,10 @@
 name: V4 Binance Spot Scanner Live
 
 on:
-  workflow_dispatch:
+  workflow_dispatch: # ম্যানুয়ালি চালানোর জন্য
   schedule:
-    # গিটহাব অ্যাকশনে লুপ চালানো না গেলে প্রতি ৬ ঘণ্টা পর পর অটো রিস্টার্ট হবে
-    - cron: '0 */6 * * *'
+    # প্রতি ৩০ মিনিট পর পর রান করবে (ফ্রি ২০০০ মিনিট লিমিটের মধ্যে থাকবে)
+    - cron: '*/30 * * * *' 
 
 permissions:
   contents: read
@@ -17,8 +17,7 @@ jobs:
   live-scan:
     name: Run Live Scanner Pipeline
     runs-on: ubuntu-latest
-    # গিটহাবের সর্বোচ্চ লিমিট ৩৬০ মিনিট (৬ ঘণ্টা)
-    timeout-minutes: 360 
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -46,7 +45,6 @@ jobs:
 
       - name: Run Live Scanner
         env:
-          # গিটহাব রিপোজিটরির Settings -> Secrets and variables -> Actions এ এগুলো সেট করতে হবে
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_ENABLED: "true"
