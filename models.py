@@ -1,8 +1,7 @@
-
 """
 File: models.py
 Project: Binance Spot USDT Smart Signal Scanner V4
-Version: 4.0.0
+Version: 4.0.1 (MarketSnapshot Optional Patched)
 Python: 3.11+
 
 Central data models shared by all scanner engines.
@@ -195,7 +194,7 @@ class OrderBookSnapshot:
 
 
 # ============================================================
-# MARKET SNAPSHOT
+# MARKET SNAPSHOT (PATCHED FOR OPTIONAL FIELDS)
 # ============================================================
 
 @dataclass
@@ -203,13 +202,13 @@ class MarketSnapshot:
     symbol: str
 
     last_price: float
-    price_change_percent_24h: float
-
-    quote_volume_24h: float
-    base_volume_24h: float
-
-    high_24h: float
-    low_24h: float
+    
+    # Optional fields with default fallbacks
+    price_change_percent_24h: Optional[float] = 0.0
+    quote_volume_24h: Optional[float] = 0.0
+    base_volume_24h: Optional[float] = 0.0
+    high_24h: Optional[float] = 0.0
+    low_24h: Optional[float] = 0.0
 
     bid_price: Optional[float] = None
     ask_price: Optional[float] = None
@@ -219,6 +218,13 @@ class MarketSnapshot:
     def __post_init__(self) -> None:
         if not self.symbol.endswith("USDT"):
             raise ValueError("Only USDT pairs are supported.")
+
+        # Convert None to 0.0 to avoid validation errors on missing data
+        self.price_change_percent_24h = self.price_change_percent_24h or 0.0
+        self.quote_volume_24h = self.quote_volume_24h or 0.0
+        self.base_volume_24h = self.base_volume_24h or 0.0
+        self.high_24h = self.high_24h or self.last_price
+        self.low_24h = self.low_24h or self.last_price
 
         validate_positive("last_price", self.last_price)
         validate_positive("quote_volume_24h", self.quote_volume_24h, True)
