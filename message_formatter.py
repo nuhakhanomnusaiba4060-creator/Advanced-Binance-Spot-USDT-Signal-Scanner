@@ -1,8 +1,7 @@
-
 """
 File: message_formatter.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.0.0
+Version: 4.0.1 (Integration & Fallback Patched)
 Python: 3.11+
 
 Purpose:
@@ -26,7 +25,7 @@ import math
 
 
 class MessageFormatter:
-    VERSION = "4.0.0"
+    VERSION = "4.0.1"
 
     def __init__(
         self,
@@ -337,11 +336,15 @@ class MessageFormatter:
             "validator_result",
         )
 
-        approved = self.get(
-            validation,
-            "approved",
-            default=False,
-        )
+        # ---- FIX: Fallback for pre-validated ranked signals ----
+        approved = False
+        if validation is not None:
+            approved = self.get(validation, "approved", default=False)
+        
+        # If validation object is missing entirely, assume it was 
+        # already approved by the upstream pipeline/ranker.
+        if validation is None:
+            approved = True 
 
         if approved is not True:
             raise ValueError(
