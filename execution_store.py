@@ -2,29 +2,28 @@
 """
 File: execution_store.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 1.0.0
+Version: 1.1.0
 
 Purpose:
-- Persistent execution ledger.
+- Persistent BUY and SELL execution ledger.
 - Persistent Spot position records.
-- Duplicate signal execution protection.
-- Atomic JSON writes.
-- Automatic backup before replacing existing data.
-- Thread-safe read/write operations.
+- Duplicate client order ID protection.
+- Atomic JSON writes and backup recovery.
+- Thread-safe operations within one process.
 - No Futures, Margin or Short Selling.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
-import shutil
 import tempfile
 import threading
 
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -37,12 +36,12 @@ class ExecutionStoreError(Exception):
 
 
 class DuplicateExecutionError(ExecutionStoreError):
-    """Signal already exists in execution ledger."""
+    """Execution already exists."""
 
 
 class ExecutionStore:
 
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
 
     ORDER_STATUSES = {
         "RESERVED",
@@ -53,9 +52,12 @@ class ExecutionStore:
         "CANCELED",
         "REJECTED",
         "EXPIRED",
+        "EXPIRED_IN_MATCH",
         "UNKNOWN",
         "NOT_CONFIRMED",
     }
+
+    ORDER_SIDES = {"BUY", "SELL"}
 
     POSITION_STATUSES = {
         "OPEN",
@@ -73,7 +75,6 @@ class ExecutionStore:
         self.backup_path = self.file_path.with_suffix(
             self.file_path.suffix + ".bak"
         )
-
         self.lock = threading.RLock()
 
         self.file_path.parent.mkdir(
@@ -83,30 +84,56 @@ class ExecutionStore:
 
         if not self.file_path.exists():
             self._write_data(self._empty_data())
-
         else:
             self._load_data()
 
     # ---------------------------------------------------------
-    # DATA STRUCTURE
+    # HELPERS
     # ---------------------------------------------------------
 
     @staticmethod
     def _now() -> str:
+        return datetime.now(timezone.utc).isoformat()
 
-        return datetime.now(
-            timezone.utc
-        ).isoformat()
-
-    @staticmethod
-    def _empty_data() -> dict[str, Any]:
-
+    @classmethod
+    def _empty_data(cls) -> dict[str, Any]:
         return {
-            "version": ExecutionStore.VERSION,
-            "updated_at": ExecutionStore._now(),
+            "version": cls.VERSION,
+            "updated_at": cls._now(),
             "orders": {},
             "positions": {},
         }
+
+    @staticmethod
+    def _decimal(
+        value: Any,
+        field: str,
+        allow_zero: bool = False,
+    ) -> Decimal:
+
+        try:
+            result = Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ExecutionStoreError(
+                f"Invalid numeric value: {field}"
+            )
+
+        if not result.is_finite():
+            raise ExecutionStoreError(
+                f"Invalid numeric value: {field}"
+            )
+
+        if allow_zero:
+            if result < 0:
+                raise ExecutionStoreError(
+                    f"{field} cannot be negative."
+                )
+        elif result <= 0:
+            raise ExecutionStoreError(
+                f"{field} must be positive."
+            )
+
+        return result
 
     @staticmethod
     def _json_default(value: Any) -> Any:
@@ -121,18 +148,12 @@ class ExecutionStore:
             f"Unsupported JSON value: {type(value).__name__}"
         )
 
-    # ---------------------------------------------------------
-    # FILE OPERATIONS
-    # ---------------------------------------------------------
-
-    def _validate_data(
-        self,
-        data: Any,
-    ) -> dict[str, Any]:
+    @staticmethod
+    def _validate_data(data: Any) -> dict[str, Any]:
 
         if not isinstance(data, dict):
             raise ExecutionStoreError(
-                "Execution store must contain a JSON object."
+                "Execution store must be a JSON object."
             )
 
         if not isinstance(data.get("orders"), dict):
@@ -145,23 +166,19 @@ class ExecutionStore:
                 "Invalid positions database."
             )
 
-        data.setdefault("version", self.VERSION)
-        data.setdefault("updated_at", self._now())
+        data.setdefault("version", ExecutionStore.VERSION)
+        data.setdefault("updated_at", ExecutionStore._now())
 
         return data
 
-    def _read_file(
-        self,
-        path: Path,
-    ) -> dict[str, Any]:
+    # ---------------------------------------------------------
+    # READ AND WRITE
+    # ---------------------------------------------------------
+
+    def _read_file(self, path: Path) -> dict[str, Any]:
 
         try:
-
-            with path.open(
-                "r",
-                encoding="utf-8",
-            ) as file:
-
+            with path.open("r", encoding="utf-8") as file:
                 data = json.load(file)
 
             return self._validate_data(data)
@@ -171,34 +188,28 @@ class ExecutionStore:
             json.JSONDecodeError,
             ExecutionStoreError,
         ) as exc:
-
             raise ExecutionStoreError(
-                f"Cannot read execution store: {exc}"
+                f"Cannot read {path}: {exc}"
             ) from exc
 
     def _load_data(self) -> dict[str, Any]:
 
         with self.lock:
 
-            if self.file_path.exists():
+            try:
+                return self._read_file(self.file_path)
 
-                try:
-                    return self._read_file(
-                        self.file_path
-                    )
+            except ExecutionStoreError as primary_error:
 
-                except ExecutionStoreError as primary_error:
-
-                    logger.error(
-                        "Primary execution store is invalid: %s",
-                        primary_error,
-                    )
+                logger.error(
+                    "Primary store invalid: %s",
+                    primary_error,
+                )
 
             if self.backup_path.exists():
 
                 try:
-
-                    backup_data = self._read_file(
+                    recovered = self._read_file(
                         self.backup_path
                     )
 
@@ -206,13 +217,11 @@ class ExecutionStore:
                         "Execution store recovered from backup."
                     )
 
-                    return backup_data
+                    return recovered
 
                 except ExecutionStoreError as backup_error:
-
                     raise ExecutionStoreError(
-                        "Primary and backup execution stores "
-                        "are invalid. Manual recovery required. "
+                        "Primary and backup stores are invalid. "
                         f"Backup error: {backup_error}"
                     ) from backup_error
 
@@ -220,17 +229,23 @@ class ExecutionStore:
                 "Execution store cannot be recovered."
             )
 
-    def _write_data(
-        self,
-        data: dict[str, Any],
-    ) -> None:
+    def _get_data(self) -> dict[str, Any]:
+
+        if not self.file_path.exists():
+            return self._empty_data()
+
+        return self._load_data()
+
+    def _write_data(self, data: dict[str, Any]) -> None:
 
         with self.lock:
 
             data = self._validate_data(data)
+            data["version"] = self.VERSION
             data["updated_at"] = self._now()
 
             temp_path: Path | None = None
+            backup_temp: Path | None = None
 
             try:
 
@@ -256,25 +271,29 @@ class ExecutionStore:
                     temp_file.flush()
                     os.fsync(temp_file.fileno())
 
-                # Preserve previous valid data as backup.
+                # Preserve the previous valid database.
                 if self.file_path.exists():
 
                     try:
-                        current_data = self._read_file(
+                        previous = self._read_file(
                             self.file_path
                         )
 
-                        backup_temp = self.backup_path.with_suffix(
-                            self.backup_path.suffix + ".tmp"
-                        )
-
-                        with backup_temp.open(
-                            "w",
+                        with tempfile.NamedTemporaryFile(
+                            mode="w",
                             encoding="utf-8",
+                            dir=self.file_path.parent,
+                            prefix=".execution_backup_",
+                            suffix=".tmp",
+                            delete=False,
                         ) as backup_file:
 
+                            backup_temp = Path(
+                                backup_file.name
+                            )
+
                             json.dump(
-                                current_data,
+                                previous,
                                 backup_file,
                                 indent=2,
                                 ensure_ascii=False,
@@ -288,43 +307,36 @@ class ExecutionStore:
                             backup_temp,
                             self.backup_path,
                         )
+                        backup_temp = None
 
                     except ExecutionStoreError:
                         logger.error(
-                            "Existing store is invalid; "
-                            "backup was not overwritten."
+                            "Previous store invalid; "
+                            "existing backup preserved."
                         )
 
                 os.replace(
                     temp_path,
                     self.file_path,
                 )
-
                 temp_path = None
 
             except OSError as exc:
-
                 raise ExecutionStoreError(
                     f"Cannot write execution store: {exc}"
                 ) from exc
 
             finally:
 
-                if temp_path and temp_path.exists():
-
-                    try:
-                        temp_path.unlink()
-                    except OSError:
-                        logger.warning(
-                            "Could not remove temporary store file."
-                        )
-
-    def _get_data(self) -> dict[str, Any]:
-
-        if not self.file_path.exists():
-            return self._empty_data()
-
-        return self._load_data()
+                for leftover in (temp_path, backup_temp):
+                    if leftover and leftover.exists():
+                        try:
+                            leftover.unlink()
+                        except OSError:
+                            logger.warning(
+                                "Could not remove temporary file: %s",
+                                leftover,
+                            )
 
     # ---------------------------------------------------------
     # ORDER LEDGER
@@ -336,12 +348,14 @@ class ExecutionStore:
         symbol: str,
         signal_id: str,
         signal_type: str,
-        quote_amount_usdt: Any,
+        quote_amount_usdt: Any = "0",
+        side: str = "BUY",
+        base_quantity: Any = "0",
     ) -> dict[str, Any]:
         """
-        Reserve a signal before sending an exchange order.
+        Reserve a BUY or SELL order before exchange submission.
 
-        Existing client_order_id is never overwritten.
+        Existing client_order_id values cannot be reused.
         """
 
         if not client_order_id:
@@ -354,11 +368,33 @@ class ExecutionStore:
                 "Symbol and signal_id are required."
             )
 
-        amount = Decimal(str(quote_amount_usdt))
+        side = str(side).upper()
 
-        if not amount.is_finite() or amount <= 0:
+        if side not in self.ORDER_SIDES:
             raise ExecutionStoreError(
-                "Invalid quote amount."
+                "Only Spot BUY and SELL are permitted."
+            )
+
+        quote_amount = self._decimal(
+            quote_amount_usdt,
+            "quote_amount_usdt",
+            allow_zero=True,
+        )
+
+        base_qty = self._decimal(
+            base_quantity,
+            "base_quantity",
+            allow_zero=True,
+        )
+
+        if side == "BUY" and quote_amount <= 0:
+            raise ExecutionStoreError(
+                "BUY order requires positive USDT amount."
+            )
+
+        if side == "SELL" and base_qty <= 0:
+            raise ExecutionStoreError(
+                "SELL order requires positive base quantity."
             )
 
         with self.lock:
@@ -367,7 +403,7 @@ class ExecutionStore:
 
             if client_order_id in data["orders"]:
                 raise DuplicateExecutionError(
-                    f"Execution already recorded: {client_order_id}"
+                    f"Execution already exists: {client_order_id}"
                 )
 
             record = {
@@ -375,8 +411,15 @@ class ExecutionStore:
                 "symbol": symbol.upper(),
                 "signal_id": str(signal_id),
                 "signal_type": str(signal_type).upper(),
-                "side": "BUY",
-                "quote_amount_usdt": format(amount, "f"),
+                "side": side,
+                "quote_amount_usdt": format(
+                    quote_amount,
+                    "f",
+                ),
+                "base_quantity": format(
+                    base_qty,
+                    "f",
+                ),
                 "status": "RESERVED",
                 "exchange_order_id": None,
                 "executed_qty": "0",
@@ -388,10 +431,9 @@ class ExecutionStore:
             }
 
             data["orders"][client_order_id] = record
-
             self._write_data(data)
 
-            return dict(record)
+            return copy.deepcopy(record)
 
     def update_order(
         self,
@@ -408,6 +450,7 @@ class ExecutionStore:
             "client_order_id",
             "symbol",
             "signal_id",
+            "signal_type",
             "side",
             "created_at",
         }
@@ -420,15 +463,14 @@ class ExecutionStore:
         with self.lock:
 
             data = self._get_data()
-
-            record = data["orders"].get(
-                client_order_id
-            )
+            record = data["orders"].get(client_order_id)
 
             if record is None:
                 raise ExecutionStoreError(
                     "Order record not found."
                 )
+
+            updates = copy.deepcopy(updates)
 
             if "status" in updates:
 
@@ -448,7 +490,7 @@ class ExecutionStore:
 
             self._write_data(data)
 
-            return dict(record)
+            return copy.deepcopy(record)
 
     def get_order(
         self,
@@ -458,42 +500,47 @@ class ExecutionStore:
         with self.lock:
 
             data = self._get_data()
-            record = data["orders"].get(
-                client_order_id
-            )
+            record = data["orders"].get(client_order_id)
 
-            return dict(record) if record else None
+            return copy.deepcopy(record) if record else None
 
     def list_orders(
         self,
         symbol: str | None = None,
+        side: str | None = None,
+        status: str | None = None,
     ) -> list[dict[str, Any]]:
 
         with self.lock:
 
             data = self._get_data()
-
-            records = list(
-                data["orders"].values()
-            )
+            records = list(data["orders"].values())
 
             if symbol:
-
                 symbol = symbol.upper()
-
                 records = [
-                    record
-                    for record in records
-                    if record.get("symbol") == symbol
+                    item for item in records
+                    if item.get("symbol") == symbol
                 ]
 
-            return [
-                dict(record)
-                for record in records
-            ]
+            if side:
+                side = side.upper()
+                records = [
+                    item for item in records
+                    if item.get("side") == side
+                ]
+
+            if status:
+                status = status.upper()
+                records = [
+                    item for item in records
+                    if item.get("status") == status
+                ]
+
+            return copy.deepcopy(records)
 
     # ---------------------------------------------------------
-    # POSITION MANAGEMENT STORAGE
+    # POSITION STORAGE
     # ---------------------------------------------------------
 
     def save_position(
@@ -528,7 +575,7 @@ class ExecutionStore:
                     f"Position already exists: {position_id}"
                 )
 
-            record = dict(position)
+            record = copy.deepcopy(position)
 
             record["position_id"] = position_id
             record["symbol"] = str(symbol).upper()
@@ -545,10 +592,9 @@ class ExecutionStore:
             record["updated_at"] = self._now()
 
             data["positions"][position_id] = record
-
             self._write_data(data)
 
-            return dict(record)
+            return copy.deepcopy(record)
 
     def update_position(
         self,
@@ -575,15 +621,14 @@ class ExecutionStore:
         with self.lock:
 
             data = self._get_data()
-
-            record = data["positions"].get(
-                position_id
-            )
+            record = data["positions"].get(position_id)
 
             if record is None:
                 raise ExecutionStoreError(
                     "Position not found."
                 )
+
+            updates = copy.deepcopy(updates)
 
             if "status" in updates:
 
@@ -603,7 +648,7 @@ class ExecutionStore:
 
             self._write_data(data)
 
-            return dict(record)
+            return copy.deepcopy(record)
 
     def get_position(
         self,
@@ -613,40 +658,36 @@ class ExecutionStore:
         with self.lock:
 
             data = self._get_data()
+            record = data["positions"].get(position_id)
 
-            record = data["positions"].get(
-                position_id
-            )
-
-            return dict(record) if record else None
+            return copy.deepcopy(record) if record else None
 
     def list_positions(
         self,
         status: str | None = None,
+        symbol: str | None = None,
     ) -> list[dict[str, Any]]:
 
         with self.lock:
 
             data = self._get_data()
-
-            records = list(
-                data["positions"].values()
-            )
+            records = list(data["positions"].values())
 
             if status:
-
                 status = status.upper()
-
                 records = [
-                    record
-                    for record in records
-                    if record.get("status") == status
+                    item for item in records
+                    if item.get("status") == status
                 ]
 
-            return [
-                dict(record)
-                for record in records
-            ]
+            if symbol:
+                symbol = symbol.upper()
+                records = [
+                    item for item in records
+                    if item.get("symbol") == symbol
+                ]
+
+            return copy.deepcopy(records)
 
     # ---------------------------------------------------------
     # SUMMARY
@@ -658,36 +699,36 @@ class ExecutionStore:
 
             data = self._get_data()
 
-            orders = list(
-                data["orders"].values()
-            )
-
-            positions = list(
-                data["positions"].values()
-            )
+            orders = list(data["orders"].values())
+            positions = list(data["positions"].values())
 
             return {
                 "version": self.VERSION,
                 "total_orders": len(orders),
+                "buy_orders": sum(
+                    1 for item in orders
+                    if item.get("side") == "BUY"
+                ),
+                "sell_orders": sum(
+                    1 for item in orders
+                    if item.get("side") == "SELL"
+                ),
+                "filled_orders": sum(
+                    1 for item in orders
+                    if item.get("status") == "FILLED"
+                ),
+                "unknown_orders": sum(
+                    1 for item in orders
+                    if item.get("status") == "UNKNOWN"
+                ),
                 "total_positions": len(positions),
                 "open_positions": sum(
-                    1
-                    for position in positions
-                    if position.get("status") in {
+                    1 for item in positions
+                    if item.get("status") in {
                         "OPEN",
                         "PARTIALLY_CLOSED",
                         "UNKNOWN",
                     }
-                ),
-                "filled_orders": sum(
-                    1
-                    for order in orders
-                    if order.get("status") == "FILLED"
-                ),
-                "unknown_orders": sum(
-                    1
-                    for order in orders
-                    if order.get("status") == "UNKNOWN"
                 ),
                 "updated_at": data.get("updated_at"),
             }
