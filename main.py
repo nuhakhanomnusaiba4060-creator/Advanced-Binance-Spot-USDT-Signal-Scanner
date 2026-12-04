@@ -1,7 +1,7 @@
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.4.0 (30-Min Cron Mode)
+Version: 4.4.1 (BTC Regime Param Fix)
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 PROJECT_NAME = "Binance Spot Smart Signal Scanner V4"
-PROJECT_VERSION = "4.4.0"
+PROJECT_VERSION = "4.4.1"
 LOGGER_NAME = "v4.main"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -157,7 +157,15 @@ def invoke_by_signature(method: Callable, values: dict, aliases: dict | None = N
 def call_engine(instance: Any, method_names: tuple, component: str, **values):
     method = resolve_method(instance, method_names, component)
     try:
-        return invoke_by_signature(method, values, {"candles": ("klines", "ohlcv", "data"), "symbol": ("pair", "trading_pair"), "timeframe": ("interval", "tf"), "order_book": ("orderbook", "depth", "book"), "reference_price": ("current_price", "price", "last_price")})
+        # Extended aliases for BTC Regime parameter names
+        return invoke_by_signature(method, values, {
+            "candles": ("klines", "ohlcv", "data", "candles_by_timeframe", "timeframes"),
+            "candles_by_timeframe": ("candles", "klines", "ohlcv", "data", "timeframes"),
+            "symbol": ("pair", "trading_pair"),
+            "timeframe": ("interval", "tf"),
+            "order_book": ("orderbook", "depth", "book"),
+            "reference_price": ("current_price", "price", "last_price")
+        })
     except Exception as exc: raise IntegrationError(f"{component} failed: {exc}") from exc
 
 def require_result(value: Any, stage: str):
@@ -253,7 +261,16 @@ class PipelineHandlers:
             if not data: raise PipelineError(f"BTC {tf} closed candles unavailable")
             candles[tf] = data
 
-        result = call_engine(self.e.btc_regime, ("analyze", "analyze_market"), "BTC Regime", candles=candles, symbol="BTCUSDT")
+        # Send both candles AND candles_by_timeframe for compatibility
+        result = call_engine(
+            self.e.btc_regime, 
+            ("analyze", "analyze_market", "detect_regime"), 
+            "BTC Regime", 
+            candles=candles, 
+            candles_by_timeframe=candles,
+            timeframes=candles,
+            symbol="BTCUSDT"
+        )
         permission = explicit_bool(get_value(result, "allow_new_longs", "buy_allowed", "long_allowed"))
         return {"btc_regime": result, "btc_permission": permission}
 
@@ -279,7 +296,8 @@ class PipelineHandlers:
                     "symbol": symbol, "candidate": candidate, "market": market,
                     "technical": technical, "structure": structure, "volume": volume, "liquidity": liquidity, "fundamental": None,
                 })
-            except Exception: pass
+            except Exception as e:
+                logger.debug(f"Analysis skipped for {symbol}: {e}")
         return {"analysis_results": results}
 
     def build_entries(self, context: dict) -> dict:
@@ -327,7 +345,7 @@ class PipelineHandlers:
         return {"ranked_signals": ranked}
 
 # ============================================================
-# APPLICATION EXECUTION (SINGLE RUN FOR CRON)
+# APPLICATION EXECUTION
 # ============================================================
 class V4Application:
     def __init__(self):
@@ -349,8 +367,7 @@ class V4Application:
             if not bot.is_configured():
                 logger.error("Telegram Bot Token or Chat ID missing in ENV!")
                 return
-            # চাইলে নিচের লাইনটি মুছে দিতে পারেন, যাতে বারবার টেস্ট মেসেজ না আসে
-            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is now online and ready to send signals.")
+            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.4.1).")
             if res.success:
                 logger.info("Telegram test message sent successfully!")
             else:
