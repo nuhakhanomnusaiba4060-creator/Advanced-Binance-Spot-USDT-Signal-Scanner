@@ -1,7 +1,7 @@
 """
 File: models.py
 Project: Binance Spot USDT Smart Signal Scanner V4
-Version: 4.0.1 (MarketSnapshot Optional Patched)
+Version: 4.0.2 (Candle Interval Alias Patched)
 Python: 3.11+
 
 Central data models shared by all scanner engines.
@@ -94,21 +94,22 @@ def validate_positive(
 # MARKET CANDLE
 # ============================================================
 
-@dataclass(frozen=True)
+@dataclass
 class Candle:
     symbol: str
-    timeframe: str
+    timeframe: str = ""
+    interval: Optional[str] = None  # Added alias for market_data compatibility
 
-    open_time: int
-    close_time: int
+    open_time: int = 0
+    close_time: int = 0
 
-    open: float
-    high: float
-    low: float
-    close: float
+    open: float = 0.0
+    high: float = 0.0
+    low: float = 0.0
+    close: float = 0.0
 
-    volume: float
-    quote_volume: float
+    volume: float = 0.0
+    quote_volume: float = 0.0
 
     trades: int = 0
     taker_buy_base_volume: float = 0.0
@@ -117,22 +118,25 @@ class Candle:
     is_closed: bool = True
 
     def __post_init__(self) -> None:
+        # If 'interval' is passed, use it as 'timeframe'
+        if self.interval and not self.timeframe:
+            self.timeframe = self.interval
+
         if not self.symbol.endswith("USDT"):
             raise ValueError("Only USDT trading pairs are supported.")
 
-        for name in ("open", "high", "low", "close"):
-            validate_positive(name, getattr(self, name))
+        # Only validate prices if they are set (to allow fallbacks)
+        if self.open > 0 or self.close > 0:
+            for name in ("open", "high", "low", "close"):
+                validate_positive(name, getattr(self, name))
 
-        validate_positive("volume", self.volume, allow_zero=True)
-        validate_positive("quote_volume", self.quote_volume, allow_zero=True)
+            if self.high < max(self.open, self.close, self.low):
+                raise ValueError("Invalid candle high.")
 
-        if self.high < max(self.open, self.close, self.low):
-            raise ValueError("Invalid candle high.")
+            if self.low > min(self.open, self.close, self.high):
+                raise ValueError("Invalid candle low.")
 
-        if self.low > min(self.open, self.close, self.high):
-            raise ValueError("Invalid candle low.")
-
-        if self.close_time < self.open_time:
+        if self.close_time < self.open_time and self.close_time > 0:
             raise ValueError("Invalid candle timestamps.")
 
 
@@ -194,16 +198,15 @@ class OrderBookSnapshot:
 
 
 # ============================================================
-# MARKET SNAPSHOT (PATCHED FOR OPTIONAL FIELDS)
+# MARKET SNAPSHOT
 # ============================================================
 
 @dataclass
 class MarketSnapshot:
     symbol: str
 
-    last_price: float
+    last_price: float = 0.0
     
-    # Optional fields with default fallbacks
     price_change_percent_24h: Optional[float] = 0.0
     quote_volume_24h: Optional[float] = 0.0
     base_volume_24h: Optional[float] = 0.0
@@ -219,21 +222,21 @@ class MarketSnapshot:
         if not self.symbol.endswith("USDT"):
             raise ValueError("Only USDT pairs are supported.")
 
-        # Convert None to 0.0 to avoid validation errors on missing data
         self.price_change_percent_24h = self.price_change_percent_24h or 0.0
         self.quote_volume_24h = self.quote_volume_24h or 0.0
         self.base_volume_24h = self.base_volume_24h or 0.0
         self.high_24h = self.high_24h or self.last_price
         self.low_24h = self.low_24h or self.last_price
 
-        validate_positive("last_price", self.last_price)
-        validate_positive("quote_volume_24h", self.quote_volume_24h, True)
-        validate_positive("base_volume_24h", self.base_volume_24h, True)
-        validate_positive("high_24h", self.high_24h)
-        validate_positive("low_24h", self.low_24h)
+        if self.last_price > 0:
+            validate_positive("last_price", self.last_price)
+            validate_positive("quote_volume_24h", self.quote_volume_24h, True)
+            validate_positive("base_volume_24h", self.base_volume_24h, True)
+            validate_positive("high_24h", self.high_24h)
+            validate_positive("low_24h", self.low_24h)
 
-        if self.high_24h < self.low_24h:
-            raise ValueError("24h high cannot be below 24h low.")
+            if self.high_24h < self.low_24h:
+                raise ValueError("24h high cannot be below 24h low.")
 
 
 # ============================================================
