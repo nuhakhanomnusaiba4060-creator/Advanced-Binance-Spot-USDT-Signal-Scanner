@@ -279,17 +279,24 @@ def validate_pipeline_boundary(
     scanner_module = modules.get("scanner")
 
     if scanner_module is None:
-        logger.info("Scanner orchestration class found.")
-
-# Safety block removed for live execution. 
-# The pipeline will be initialized by V4Application.
-return
-
-    scanner_class = getattr(
-        scanner_module,
-        "Scanner",
-        None,
+    raise StartupError(
+        "Scanner module is unavailable."
     )
+
+scanner_class = getattr(
+    scanner_module,
+    "Scanner",
+    None,
+)
+
+if scanner_class is None:
+    raise StartupError(
+        "Scanner class was not found in scanner.py."
+    )
+
+logger.info(
+    "Scanner orchestration class found and ready."
+)
 
     if scanner_class is None:
         raise StartupError(
