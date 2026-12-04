@@ -2,7 +2,7 @@
 """
 File: signal_tracker.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.2.1
+Version: 4.2.2
 
 Purpose:
 - Track Spot BUY signal lifecycle.
@@ -39,12 +39,30 @@ from canonical_paths import (
 )
 
 
+# ---------------------------------------------------------------------------
+# VERSION AND CONFIGURATION
+# ---------------------------------------------------------------------------
+
 LOGGER = logging.getLogger(__name__)
 
-FILE_VERSION = "4.2.1"
+FILE_VERSION = "4.2.2"
 SCHEMA_VERSION = 1
 
 DEFAULT_SIGNAL_EXPIRY_HOURS = 48
+DEFAULT_DUPLICATE_COOLDOWN_MINUTES = 360
+
+
+# ---------------------------------------------------------------------------
+# EXCEPTIONS
+# ---------------------------------------------------------------------------
+
+class SignalTrackerError(Exception):
+    """Base exception for SignalTracker errors."""
+
+
+# ---------------------------------------------------------------------------
+# SIGNAL STATUSES
+# ---------------------------------------------------------------------------
 
 VALID_STATUSES = {
     "PENDING",
@@ -64,8 +82,9 @@ TERMINAL_STATUSES = {
     "CANCELLED",
 }
 
+
 # ---------------------------------------------------------------------------
-# Default Tracker Configuration
+# SIGNAL TRACKER
 # ---------------------------------------------------------------------------
 
 class SignalTracker:
@@ -121,9 +140,9 @@ class SignalTracker:
 
         self._load_history()
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # TIME AND VALIDATION
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     @staticmethod
     def _now() -> datetime:
@@ -253,9 +272,9 @@ class SignalTracker:
             SignalTracker._get(data, *names)
         )
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # DUPLICATE DETECTION
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     @staticmethod
     def _is_active_status(status: Any) -> bool:
@@ -276,6 +295,7 @@ class SignalTracker:
         self,
         signal: dict[str, Any],
     ) -> Optional[datetime]:
+
         completed_at = self._parse_datetime(
             signal.get("completed_at")
         )
@@ -295,7 +315,6 @@ class SignalTracker:
         """
         Internal duplicate check.
 
-        IMPORTANT:
         Caller must hold self._lock.
 
         Returns:
@@ -377,6 +396,7 @@ class SignalTracker:
         symbol: Any,
         timeframe: Optional[str] = None,
     ) -> bool:
+
         target_symbol = self._normalize_symbol(symbol)
 
         if not self._is_valid_spot_symbol(target_symbol):
@@ -406,6 +426,7 @@ class SignalTracker:
         timeframe: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> bool:
+
         target_symbol = self._normalize_symbol(symbol)
 
         if not self._is_valid_spot_symbol(target_symbol):
@@ -435,15 +456,16 @@ class SignalTracker:
         timeframe: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> bool:
+
         return self.is_duplicate(
             symbol=symbol,
             timeframe=timeframe,
             now=now,
         )
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # FILE STORAGE
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def _empty_history(self) -> dict[str, Any]:
         return {
@@ -454,6 +476,7 @@ class SignalTracker:
         }
 
     def _validate_history(self, data: Any) -> dict[str, Any]:
+
         if not isinstance(data, dict):
             raise SignalTrackerError(
                 "History file must contain a JSON object."
@@ -491,7 +514,9 @@ class SignalTracker:
         }
 
     def _load_history(self) -> None:
+
         with self._lock:
+
             if not self.history_file.exists():
                 self.history = self._empty_history()
                 return
@@ -506,6 +531,7 @@ class SignalTracker:
                 self.history = self._validate_history(data)
 
             except Exception as primary_error:
+
                 LOGGER.error(
                     "Signal history could not be loaded: %s",
                     primary_error,
@@ -532,6 +558,7 @@ class SignalTracker:
                     )
 
                 except Exception as backup_error:
+
                     LOGGER.error(
                         "Backup recovery failed: %s",
                         backup_error,
@@ -544,6 +571,7 @@ class SignalTracker:
                     ) from backup_error
 
     def _save_history(self) -> None:
+
         self.history["updated_at"] = self._now_iso()
 
         self.history["signals"] = self.history[
@@ -564,6 +592,7 @@ class SignalTracker:
                 "w",
                 encoding="utf-8",
             ) as file:
+
                 json.dump(
                     self.history,
                     file,
@@ -587,6 +616,7 @@ class SignalTracker:
             )
 
         except Exception as exc:
+
             try:
                 if temp_file.exists():
                     temp_file.unlink()
@@ -597,11 +627,12 @@ class SignalTracker:
                 f"Could not save signal history: {exc}"
             ) from exc
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # SIGNAL NORMALIZATION
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def _extract_signal_data(self, signal: Any) -> dict[str, Any]:
+
         symbol = self._normalize_symbol(
             self._get(signal, "symbol")
         )
@@ -754,9 +785,9 @@ class SignalTracker:
             "expiry_at": expiry_at.isoformat(),
         }
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # REGISTER SIGNAL
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def register_signal(self, signal: Any) -> dict[str, Any]:
         """
@@ -776,7 +807,6 @@ class SignalTracker:
 
         with self._lock:
 
-            # Preserve existing idempotent behavior for same signal_id.
             existing = self._find_signal(
                 normalized["signal_id"]
             )
@@ -789,8 +819,6 @@ class SignalTracker:
                     "signal": copy.deepcopy(existing),
                 }
 
-            # Symbol-wide duplicate check must happen inside
-            # the same lock as registration.
             duplicate, reason, matching_record = (
                 self._is_duplicate_unlocked(
                     normalized["symbol"],
@@ -836,7 +864,7 @@ class SignalTracker:
                 self._save_history()
 
             except Exception:
-                # Roll back only the record created by this call.
+
                 for index in range(
                     len(self.history["signals"]) - 1,
                     -1,
@@ -860,9 +888,9 @@ class SignalTracker:
                 "signal": copy.deepcopy(record),
             }
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # SIGNAL LOOKUP
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def _find_signal(
         self,
@@ -896,6 +924,7 @@ class SignalTracker:
     ) -> list[dict[str, Any]]:
 
         with self._lock:
+
             records = self.history["signals"]
 
             if symbol:
@@ -916,9 +945,9 @@ class SignalTracker:
 
             return copy.deepcopy(records)
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # CANDLE VALIDATION
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def _normalize_candle(
         self,
@@ -979,9 +1008,9 @@ class SignalTracker:
             "close": close,
         }
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # CANDLE PROCESSING
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def _update_price_extremes(
         self,
@@ -1142,9 +1171,9 @@ class SignalTracker:
 
         return changed
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # UPDATE TRACKING
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def update_from_candles(
         self,
@@ -1237,9 +1266,9 @@ class SignalTracker:
             "errors": skipped,
         }
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # EXPIRE SIGNALS
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def expire_old_signals(
         self,
@@ -1287,9 +1316,9 @@ class SignalTracker:
 
         return expired_count
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # CANCEL SIGNAL
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def cancel_signal(
         self,
@@ -1321,9 +1350,9 @@ class SignalTracker:
 
             return True
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # SUMMARY
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def get_summary(self) -> dict[str, Any]:
 
@@ -1390,9 +1419,9 @@ class SignalTracker:
                 ),
             }
 
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
     # EXPORT
-    # --------------------------------------------------
+    # -----------------------------------------------------------------------
 
     def export_history(self) -> dict[str, Any]:
 
