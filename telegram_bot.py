@@ -569,3 +569,45 @@ class TelegramBot:
 
         self.close()
         return False
+
+# ============================================================
+# Integration Wrapper for main.py
+# ============================================================
+
+def send_signals(signals: list) -> int:
+    """
+    Wrapper function to match main.py's expected interface.
+    Takes a list of ranked signals, formats them, and sends via Telegram.
+    """
+    if not signals:
+        return 0
+
+    # message_formatter মডিউলটি ইম্পোর্ট করার চেষ্টা করি
+    try:
+        import message_formatter
+    except ImportError:
+        message_formatter = None
+
+    bot = TelegramBot()
+    if not bot.is_enabled():
+        return 0
+
+    sent_count = 0
+
+    for signal in signals:
+        # যদি message_formatter থাকে, তবে সুন্দর ফরম্যাটে মেসেজ বানাবে
+        if message_formatter and hasattr(message_formatter, "format_signal"):
+            text = message_formatter.format_signal(signal)
+        else:
+            # ফলব্যাক (Fallback): যদি ফরম্যাটার না থাকে, সাধারণ টেক্সট
+            symbol = getattr(signal, "symbol", "UNKNOWN")
+            classification = getattr(signal, "classification", "BUY")
+            text = f"🚀 <b>{classification}</b> Signal\nSymbol: {symbol}"
+
+        # মেসেজ পাঠানো
+        result = bot.send_signal(text)
+        if result.success:
+            sent_count += 1
+
+    return sent_count
+    
