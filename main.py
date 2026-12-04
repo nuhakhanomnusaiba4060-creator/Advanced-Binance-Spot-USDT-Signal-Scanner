@@ -1,7 +1,7 @@
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.2.1 (Fundamental Optional / Live Ready)
+Version: 4.4.0 (30-Min Cron Mode)
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 PROJECT_NAME = "Binance Spot Smart Signal Scanner V4"
-PROJECT_VERSION = "4.2.1"
+PROJECT_VERSION = "4.4.0"
 LOGGER_NAME = "v4.main"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -185,7 +185,6 @@ class EngineContainer:
         self.signal_tracker_adapter = self.scanner = None
 
     def initialize(self):
-        # fundamental_engine সরিয়ে দেওয়া হয়েছে
         specs = (
             ("market_data", "market_data", ("MarketDataService",)),
             ("coin_selector", "coin_selector", ("CoinSelector",)),
@@ -328,7 +327,7 @@ class PipelineHandlers:
         return {"ranked_signals": ranked}
 
 # ============================================================
-# APPLICATION EXECUTION (WITH LOOP)
+# APPLICATION EXECUTION (SINGLE RUN FOR CRON)
 # ============================================================
 class V4Application:
     def __init__(self):
@@ -350,6 +349,7 @@ class V4Application:
             if not bot.is_configured():
                 logger.error("Telegram Bot Token or Chat ID missing in ENV!")
                 return
+            # চাইলে নিচের লাইনটি মুছে দিতে পারেন, যাতে বারবার টেস্ট মেসেজ না আসে
             res = bot.send_signal("✅ <b>Test Message</b>\nScanner is now online and ready to send signals.")
             if res.success:
                 logger.info("Telegram test message sent successfully!")
@@ -377,18 +377,6 @@ class V4Application:
             except Exception:
                 logger.exception("Failed to send signals to Telegram.")
 
-    def run_forever(self):
-        self.test_telegram_connection()
-        scan_interval = 300
-        while True:
-            try:
-                self.run_once()
-            except Exception:
-                logger.exception("Error during scan iteration.")
-            
-            logger.info(f"Sleeping for {scan_interval} seconds before next scan...")
-            time.sleep(scan_interval)
-
 def main() -> int:
     logger.info("=" * 60)
     logger.info("%s | Version: %s", PROJECT_NAME, PROJECT_VERSION)
@@ -397,7 +385,8 @@ def main() -> int:
     app = V4Application()
     try:
         app.initialize()
-        app.run_forever()
+        app.test_telegram_connection()
+        app.run_once()
         return 0
     except KeyboardInterrupt:
         logger.info("Scanner stopped by user.")
