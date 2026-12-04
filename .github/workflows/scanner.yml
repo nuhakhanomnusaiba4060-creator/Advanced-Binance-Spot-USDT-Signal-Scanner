@@ -1,8 +1,10 @@
-
-name: V4 Binance Spot Scanner
+name: V4 Binance Spot Scanner Live
 
 on:
   workflow_dispatch:
+  schedule:
+    # গিটহাব অ্যাকশনে লুপ চালানো না গেলে প্রতি ৬ ঘণ্টা পর পর অটো রিস্টার্ট হবে
+    - cron: '0 */6 * * *'
 
 permissions:
   contents: read
@@ -12,10 +14,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  preflight:
-    name: Scanner Preflight Validation
+  live-scan:
+    name: Run Live Scanner Pipeline
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # গিটহাবের সর্বোচ্চ লিমিট ৩৬০ মিনিট (৬ ঘণ্টা)
+    timeout-minutes: 360 
 
     steps:
       - name: Checkout repository
@@ -41,8 +44,13 @@ jobs:
         run: |
           python -m pytest --collect-only -q
 
-      - name: Confirm scanner activation status
+      - name: Run Live Scanner
+        env:
+          # গিটহাব রিপোজিটরির Settings -> Secrets and variables -> Actions এ এগুলো সেট করতে হবে
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_ENABLED: "true"
+          LOG_LEVEL: "INFO"
         run: |
-          echo "V4 scanner preflight completed."
-          echo "Automatic signal generation remains disabled."
-          echo "Pipeline integration and regression tests are required before activation."
+          echo "Starting V4 Live Scanner..."
+          python main.py
