@@ -1,7 +1,7 @@
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.4.1 (BTC Regime Param Fix)
+Version: 4.4.2 (Final Indentation Fix)
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 PROJECT_NAME = "Binance Spot Smart Signal Scanner V4"
-PROJECT_VERSION = "4.4.1"
+PROJECT_VERSION = "4.4.2"
 LOGGER_NAME = "v4.main"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -157,7 +157,6 @@ def invoke_by_signature(method: Callable, values: dict, aliases: dict | None = N
 def call_engine(instance: Any, method_names: tuple, component: str, **values):
     method = resolve_method(instance, method_names, component)
     try:
-        # Extended aliases for BTC Regime parameter names
         return invoke_by_signature(method, values, {
             "candles": ("klines", "ohlcv", "data", "candles_by_timeframe", "timeframes"),
             "candles_by_timeframe": ("candles", "klines", "ohlcv", "data", "timeframes"),
@@ -261,7 +260,6 @@ class PipelineHandlers:
             if not data: raise PipelineError(f"BTC {tf} closed candles unavailable")
             candles[tf] = data
 
-        # Send both candles AND candles_by_timeframe for compatibility
         result = call_engine(
             self.e.btc_regime, 
             ("analyze", "analyze_market", "detect_regime"), 
@@ -275,39 +273,40 @@ class PipelineHandlers:
         return {"btc_regime": result, "btc_permission": permission}
 
     def analyze_candidates(self, context: dict) -> dict:
-    results = []
-    snapshots = context.get("snapshots_by_symbol", {})
-    for candidate in context.get("filtered_candidates", []):
-        symbol = symbol_of(candidate)
-        market = snapshots.get(symbol)
-        if not market: 
-            continue
-        try:
-            candles = {tf: self.e.market_data.get_klines(symbol, tf, limit=300, closed_only=True) for tf in self.config.get("scan_timeframes", ["5m", "15m"])}
-            if not candles.get("15m"): 
+        results = []
+        snapshots = context.get("snapshots_by_symbol", {})
+        for candidate in context.get("filtered_candidates", []):
+            symbol = symbol_of(candidate)
+            market = snapshots.get(symbol)
+            if not market: 
                 continue
+            try:
+                candles = {tf: self.e.market_data.get_klines(symbol, tf, limit=300, closed_only=True) for tf in self.config.get("scan_timeframes", ["5m", "15m"])}
+                if not candles.get("15m"): 
+                    continue
 
-            technical = call_engine(self.e.technical_engine, ("analyze", "evaluate"), "Technical", candles=candles["15m"], symbol=symbol)
-            structure = call_engine(self.e.structure_engine, ("analyze", "evaluate"), "Structure", candles=candles["15m"], symbol=symbol)
-            volume = call_engine(self.e.volume_engine, ("analyze", "evaluate"), "Volume", candles=candles["15m"], symbol=symbol)
-            price = finite_float(get_value(market, "last_price", "price"))
-            order_book = resolve_method(self.e.market_data, ("get_order_book", "get_depth"), "Orderbook")(symbol=symbol)
-            liquidity = call_engine(self.e.liquidity_engine, ("analyze",), "Liquidity", order_book=order_book, reference_price=price, symbol=symbol)
+                technical = call_engine(self.e.technical_engine, ("analyze", "evaluate"), "Technical", candles=candles["15m"], symbol=symbol)
+                structure = call_engine(self.e.structure_engine, ("analyze", "evaluate"), "Structure", candles=candles["15m"], symbol=symbol)
+                volume = call_engine(self.e.volume_engine, ("analyze", "evaluate"), "Volume", candles=candles["15m"], symbol=symbol)
+                price = finite_float(get_value(market, "last_price", "price"))
+                order_book = resolve_method(self.e.market_data, ("get_order_book", "get_depth"), "Orderbook")(symbol=symbol)
+                liquidity = call_engine(self.e.liquidity_engine, ("analyze",), "Liquidity", order_book=order_book, reference_price=price, symbol=symbol)
 
-            results.append({
-                "symbol": symbol, "candidate": candidate, "market": market,
-                "technical": technical, "structure": structure, "volume": volume, "liquidity": liquidity, "fundamental": None,
-            })
-        except Exception as e:
-            logger.warning(f"Analysis skipped for {symbol}: {type(e).__name__}: {e}")
-    return {"analysis_results": results}
+                results.append({
+                    "symbol": symbol, "candidate": candidate, "market": market,
+                    "technical": technical, "structure": structure, "volume": volume, "liquidity": liquidity, "fundamental": None,
+                })
+            except Exception as e:
+                logger.warning(f"Analysis skipped for {symbol}: {type(e).__name__}: {e}")
+        return {"analysis_results": results}
 
     def build_entries(self, context: dict) -> dict:
         built = []
         for item in context.get("analysis_results", []):
             price = finite_float(get_value(item["market"], "last_price", "price"))
             entry = call_engine(self.e.entry_engine, ("analyze", "evaluate"), "Entry", candles=[], symbol=item["symbol"], current_price=price, technical=item["technical"])
-            if get_value(entry, "valid", default=False) is not True: continue
+            if get_value(entry, "valid", default=False) is not True: 
+                continue
             
             item["layer_scores"] = {
                 "btc_regime": get_value(context.get("btc_regime"), "score", default=50),
@@ -325,7 +324,8 @@ class PipelineHandlers:
         output = []
         for item in context.get("scored_candidates", []):
             risk = self.e.risk_manager.calculate(item["candidate"], item["entry_plan"], 100.0, 1.0, 50.0)
-            if get_value(risk, "valid", default=True) is False: continue
+            if get_value(risk, "valid", default=True) is False: 
+                continue
             layers = {k: finite_float(v) for k, v in item["layer_scores"].items()}
             scoring = self.e.scoring_engine.analyze(layers, gates={"data_valid": True, "btc_permission": True})
             output.append({**item, "risk_result": risk, "scoring": scoring})
@@ -369,7 +369,7 @@ class V4Application:
             if not bot.is_configured():
                 logger.error("Telegram Bot Token or Chat ID missing in ENV!")
                 return
-            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.4.1).")
+            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.4.2).")
             if res.success:
                 logger.info("Telegram test message sent successfully!")
             else:
