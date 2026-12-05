@@ -296,8 +296,8 @@ class PipelineHandlers:
                     "symbol": symbol, "candidate": candidate, "market": market,
                     "technical": technical, "structure": structure, "volume": volume, "liquidity": liquidity, "fundamental": None,
                 })
-            except Exception as e:
-                logger.debug(f"Analysis skipped for {symbol}: {e}")
+        except Exception as e:
+    logger.warning(f"Analysis skipped for {symbol}: {type(e).__name__}: {e}")
         return {"analysis_results": results}
 
     def build_entries(self, context: dict) -> dict:
