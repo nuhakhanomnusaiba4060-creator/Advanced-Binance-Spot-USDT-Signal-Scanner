@@ -1,8 +1,7 @@
-
 """
 File: technical_engine.py
 System: Binance Spot V4 Smart Signal Scanner
-Version: 4.0.0
+Version: 4.0.1 (Relaxed MIN_CANDLES)
 Formula Version: 4.0
 Python: 3.11+
 
@@ -19,8 +18,6 @@ Purpose:
 
 Dependencies:
 - Python standard library only.
-
-Test Status: NOT RUN
 """
 
 from __future__ import annotations
@@ -55,6 +52,7 @@ ATR_PERIOD = 14
 BB_PERIOD = 20
 BB_STD_MULTIPLIER = 2.0
 
+# Changed from 200 to 50 to support realistic candle availability
 MIN_CANDLES = 50
 
 
@@ -114,76 +112,40 @@ class TechnicalAnalysisResult:
 # ============================================================
 
 def _finite(value: Any) -> Optional[float]:
-
     try:
         result = float(value)
-
         if not math.isfinite(result):
             return None
-
         return result
-
     except (TypeError, ValueError, OverflowError):
         return None
 
 
 def _get(candle: Any, *names: str) -> Any:
-
     for name in names:
-
         if isinstance(candle, Mapping):
-
             if name in candle:
                 return candle[name]
-
         elif hasattr(candle, name):
-
             return getattr(candle, name)
-
     return None
 
 
 def _parse_candle(candle: Any) -> Optional[Dict[str, float]]:
-
     closed = _get(candle, "is_closed", "closed")
-
     if closed is not None and not bool(closed):
         return None
 
-    open_price = _finite(
-        _get(candle, "open", "open_price")
-    )
+    open_price = _finite(_get(candle, "open", "open_price"))
+    high_price = _finite(_get(candle, "high", "high_price"))
+    low_price = _finite(_get(candle, "low", "low_price"))
+    close_price = _finite(_get(candle, "close", "close_price"))
+    volume = _finite(_get(candle, "volume", "base_volume"))
 
-    high_price = _finite(
-        _get(candle, "high", "high_price")
-    )
-
-    low_price = _finite(
-        _get(candle, "low", "low_price")
-    )
-
-    close_price = _finite(
-        _get(candle, "close", "close_price")
-    )
-
-    volume = _finite(
-        _get(candle, "volume", "base_volume")
-    )
-
-    if None in (
-        open_price,
-        high_price,
-        low_price,
-        close_price,
-    ):
+    if None in (open_price, high_price, low_price, close_price):
         return None
 
-    if min(
-        open_price,
-        high_price,
-        low_price,
-        close_price,
-    ) <= 0:
+    if min(open_price, high_price, low_price, close_price) <= 0:
         return None
 
     if high_price < max(open_price, close_price):
@@ -204,19 +166,12 @@ def _parse_candle(candle: Any) -> Optional[Dict[str, float]]:
     }
 
 
-def _clean_candles(
-    candles: Iterable[Any],
-) -> List[Dict[str, float]]:
-
+def _clean_candles(candles: Iterable[Any]) -> List[Dict[str, float]]:
     cleaned = []
-
     for candle in candles:
-
         parsed = _parse_candle(candle)
-
         if parsed is not None:
             cleaned.append(parsed)
-
     return cleaned
 
 
@@ -224,50 +179,24 @@ def _clean_candles(
 # EMA
 # ============================================================
 
-def _ema_series(
-    values: Sequence[float],
-    period: int,
-) -> List[float]:
-
+def _ema_series(values: Sequence[float], period: int) -> List[float]:
     if period <= 0 or len(values) < period:
         return []
-
     multiplier = 2.0 / (period + 1.0)
-
     current = mean(values[:period])
-
     result = [current]
-
     for value in values[period:]:
-
-        current = (
-            value * multiplier
-            + current * (1.0 - multiplier)
-        )
-
+        current = value * multiplier + current * (1.0 - multiplier)
         result.append(current)
-
     return result
 
 
-def _latest_and_previous(
-    values: Sequence[float],
-    period: int,
-) -> tuple[Optional[float], Optional[float]]:
-
+def _latest_and_previous(values: Sequence[float], period: int) -> tuple[Optional[float], Optional[float]]:
     series = _ema_series(values, period)
-
     if not series:
         return None, None
-
     latest = series[-1]
-
-    previous = (
-        series[-2]
-        if len(series) >= 2
-        else None
-    )
-
+    previous = series[-2] if len(series) >= 2 else None
     return latest, previous
 
 
@@ -275,178 +204,85 @@ def _latest_and_previous(
 # RSI
 # ============================================================
 
-def _rsi(
-    closes: Sequence[float],
-    period: int = RSI_PERIOD,
-) -> Optional[float]:
-
+def _rsi(closes: Sequence[float], period: int = RSI_PERIOD) -> Optional[float]:
     if len(closes) <= period:
         return None
-
     gains = []
     losses = []
-
     for index in range(1, len(closes)):
-
         difference = closes[index] - closes[index - 1]
-
         gains.append(max(difference, 0.0))
         losses.append(max(-difference, 0.0))
-
     average_gain = mean(gains[:period])
     average_loss = mean(losses[:period])
-
     for index in range(period, len(gains)):
-
-        average_gain = (
-            average_gain * (period - 1)
-            + gains[index]
-        ) / period
-
-        average_loss = (
-            average_loss * (period - 1)
-            + losses[index]
-        ) / period
-
+        average_gain = (average_gain * (period - 1) + gains[index]) / period
+        average_loss = (average_loss * (period - 1) + losses[index]) / period
     if average_loss == 0:
-
         if average_gain == 0:
             return 50.0
-
         return 100.0
-
     rs = average_gain / average_loss
-
-    return 100.0 - (
-        100.0 / (1.0 + rs)
-    )
+    return 100.0 - (100.0 / (1.0 + rs))
 
 
 # ============================================================
 # MACD
 # ============================================================
 
-def _macd(
-    closes: Sequence[float],
-) -> tuple[
-    Optional[float],
-    Optional[float],
-    Optional[float],
-]:
-
+def _macd(closes: Sequence[float]) -> tuple[Optional[float], Optional[float], Optional[float]]:
     fast_series = _ema_series(closes, MACD_FAST)
     slow_series = _ema_series(closes, MACD_SLOW)
-
     if not fast_series or not slow_series:
         return None, None, None
-
-    # EMA series start at different candle positions.
     offset = MACD_SLOW - MACD_FAST
-
     aligned_fast = fast_series[offset:]
-
     if len(aligned_fast) != len(slow_series):
         return None, None, None
-
-    macd_series = [
-        fast - slow
-        for fast, slow in zip(
-            aligned_fast,
-            slow_series,
-        )
-    ]
-
-    signal_series = _ema_series(
-        macd_series,
-        MACD_SIGNAL,
-    )
-
+    macd_series = [fast - slow for fast, slow in zip(aligned_fast, slow_series)]
+    signal_series = _ema_series(macd_series, MACD_SIGNAL)
     if not signal_series:
         return None, None, None
-
     current_macd = macd_series[-1]
     current_signal = signal_series[-1]
-
     histogram = current_macd - current_signal
-
-    return (
-        current_macd,
-        current_signal,
-        histogram,
-    )
+    return current_macd, current_signal, histogram
 
 
 # ============================================================
 # TRUE RANGE AND ATR
 # ============================================================
 
-def _true_ranges(
-    candles: Sequence[Dict[str, float]],
-) -> List[float]:
-
+def _true_ranges(candles: Sequence[Dict[str, float]]) -> List[float]:
     result = []
-
     for index in range(1, len(candles)):
-
         current = candles[index]
         previous = candles[index - 1]
-
         value = max(
             current["high"] - current["low"],
-            abs(
-                current["high"]
-                - previous["close"]
-            ),
-            abs(
-                current["low"]
-                - previous["close"]
-            ),
+            abs(current["high"] - previous["close"]),
+            abs(current["low"] - previous["close"]),
         )
-
         result.append(value)
-
     return result
 
 
-def _wilder_average(
-    values: Sequence[float],
-    period: int,
-) -> List[float]:
-
+def _wilder_average(values: Sequence[float], period: int) -> List[float]:
     if len(values) < period:
         return []
-
     current = mean(values[:period])
-
     result = [current]
-
     for value in values[period:]:
-
-        current = (
-            current * (period - 1)
-            + value
-        ) / period
-
+        current = (current * (period - 1) + value) / period
         result.append(current)
-
     return result
 
 
-def _atr(
-    candles: Sequence[Dict[str, float]],
-    period: int = ATR_PERIOD,
-) -> Optional[float]:
-
+def _atr(candles: Sequence[Dict[str, float]], period: int = ATR_PERIOD) -> Optional[float]:
     ranges = _true_ranges(candles)
-
-    values = _wilder_average(
-        ranges,
-        period,
-    )
-
+    values = _wilder_average(ranges, period)
     if not values:
         return None
-
     return values[-1]
 
 
@@ -454,205 +290,73 @@ def _atr(
 # ADX AND DIRECTIONAL INDICATORS
 # ============================================================
 
-def _adx(
-    candles: Sequence[Dict[str, float]],
-    period: int = ADX_PERIOD,
-) -> tuple[
-    Optional[float],
-    Optional[float],
-    Optional[float],
-]:
-
+def _adx(candles: Sequence[Dict[str, float]], period: int = ADX_PERIOD) -> tuple[Optional[float], Optional[float], Optional[float]]:
     if len(candles) < (period * 2 + 2):
         return None, None, None
-
     true_ranges = []
     positive_dm = []
     negative_dm = []
-
     for index in range(1, len(candles)):
-
         current = candles[index]
         previous = candles[index - 1]
-
-        up_move = (
-            current["high"] - previous["high"]
-        )
-
-        down_move = (
-            previous["low"] - current["low"]
-        )
-
-        plus_dm = (
-            up_move
-            if up_move > down_move and up_move > 0
-            else 0.0
-        )
-
-        minus_dm = (
-            down_move
-            if down_move > up_move and down_move > 0
-            else 0.0
-        )
-
+        up_move = current["high"] - previous["high"]
+        down_move = previous["low"] - current["low"]
+        plus_dm = up_move if up_move > down_move and up_move > 0 else 0.0
+        minus_dm = down_move if down_move > up_move and down_move > 0 else 0.0
         tr = max(
             current["high"] - current["low"],
-            abs(
-                current["high"]
-                - previous["close"]
-            ),
-            abs(
-                current["low"]
-                - previous["close"]
-            ),
+            abs(current["high"] - previous["close"]),
+            abs(current["low"] - previous["close"]),
         )
-
         true_ranges.append(tr)
         positive_dm.append(plus_dm)
         negative_dm.append(minus_dm)
-
-    smoothed_tr = _wilder_average(
-        true_ranges,
-        period,
-    )
-
-    smoothed_plus = _wilder_average(
-        positive_dm,
-        period,
-    )
-
-    smoothed_minus = _wilder_average(
-        negative_dm,
-        period,
-    )
-
-    if not (
-        smoothed_tr
-        and smoothed_plus
-        and smoothed_minus
-    ):
+    smoothed_tr = _wilder_average(true_ranges, period)
+    smoothed_plus = _wilder_average(positive_dm, period)
+    smoothed_minus = _wilder_average(negative_dm, period)
+    if not (smoothed_tr and smoothed_plus and smoothed_minus):
         return None, None, None
-
     dx_values = []
-
     latest_plus_di = None
     latest_minus_di = None
-
-    for tr, plus, minus in zip(
-        smoothed_tr,
-        smoothed_plus,
-        smoothed_minus,
-    ):
-
+    for tr, plus, minus in zip(smoothed_tr, smoothed_plus, smoothed_minus):
         if tr <= 0:
             plus_di = 0.0
             minus_di = 0.0
-
         else:
-
             plus_di = 100.0 * plus / tr
             minus_di = 100.0 * minus / tr
-
         denominator = plus_di + minus_di
-
-        if denominator <= 0:
-            dx = 0.0
-
-        else:
-
-            dx = (
-                abs(plus_di - minus_di)
-                / denominator
-            ) * 100.0
-
+        dx = 0.0 if denominator <= 0 else (abs(plus_di - minus_di) / denominator) * 100.0
         dx_values.append(dx)
-
         latest_plus_di = plus_di
         latest_minus_di = minus_di
-
-    adx_values = _wilder_average(
-        dx_values,
-        period,
-    )
-
+    adx_values = _wilder_average(dx_values, period)
     if not adx_values:
         return None, None, None
-
-    return (
-        adx_values[-1],
-        latest_plus_di,
-        latest_minus_di,
-    )
+    return adx_values[-1], latest_plus_di, latest_minus_di
 
 
 # ============================================================
 # BOLLINGER BANDS
 # ============================================================
 
-def _bollinger(
-    closes: Sequence[float],
-    period: int = BB_PERIOD,
-    multiplier: float = BB_STD_MULTIPLIER,
-) -> tuple[
-    Optional[float],
-    Optional[float],
-    Optional[float],
-    Optional[float],
-    Optional[float],
-]:
-
+def _bollinger(closes: Sequence[float], period: int = BB_PERIOD, multiplier: float = BB_STD_MULTIPLIER) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float], Optional[float]]:
     if len(closes) < period:
         return None, None, None, None, None
-
     window = closes[-period:]
-
     middle = mean(window)
-
-    variance = mean(
-        (value - middle) ** 2
-        for value in window
-    )
-
-    standard_deviation = math.sqrt(
-        max(0.0, variance)
-    )
-
-    upper = middle + (
-        multiplier * standard_deviation
-    )
-
-    lower = middle - (
-        multiplier * standard_deviation
-    )
-
+    variance = mean((value - middle) ** 2 for value in window)
+    standard_deviation = math.sqrt(max(0.0, variance))
+    upper = middle + (multiplier * standard_deviation)
+    lower = middle - (multiplier * standard_deviation)
     if middle <= 0:
         return None, None, None, None, None
-
-    width_percent = (
-        (upper - lower) / middle
-    ) * 100.0
-
+    width_percent = ((upper - lower) / middle) * 100.0
     last_price = closes[-1]
-
     band_range = upper - lower
-
-    if band_range <= 0:
-        position = 0.5
-
-    else:
-
-        position = (
-            (last_price - lower)
-            / band_range
-        )
-
-    return (
-        upper,
-        middle,
-        lower,
-        width_percent,
-        position,
-    )
+    position = 0.5 if band_range <= 0 else (last_price - lower) / band_range
+    return upper, middle, lower, width_percent, position
 
 
 # ============================================================
@@ -670,18 +374,11 @@ class TechnicalEngine:
     It does not generate trading signals.
     """
 
-    def __init__(
-        self,
-        min_candles: int = MIN_CANDLES,
-    ):
-
+    def __init__(self, min_candles: int = MIN_CANDLES):
         self.min_candles = int(min_candles)
-
-        if self.min_candles < EMA_SLOW:
-            raise ValueError(
-                "min_candles must be at least 200 "
-                "for EMA200."
-            )
+        # Relaxed: only require 50 candles minimum
+        if self.min_candles < 50:
+            raise ValueError("min_candles must be at least 50.")
 
     def analyze(
         self,
@@ -694,17 +391,9 @@ class TechnicalEngine:
         timeframe = str(timeframe).lower().strip()
 
         try:
-
             cleaned = _clean_candles(candles)
-
         except Exception:
-
-            LOGGER.exception(
-                "Failed to parse candles for %s %s",
-                symbol,
-                timeframe,
-            )
-
+            LOGGER.exception("Failed to parse candles for %s %s", symbol, timeframe)
             return TechnicalAnalysisResult(
                 symbol=symbol,
                 timeframe=timeframe,
@@ -716,287 +405,137 @@ class TechnicalEngine:
         warnings = []
 
         if len(cleaned) < self.min_candles:
-
             return TechnicalAnalysisResult(
                 symbol=symbol,
                 timeframe=timeframe,
                 available=False,
                 candle_count=len(cleaned),
-                warnings=[
-                    f"Insufficient candles: "
-                    f"{len(cleaned)}/{self.min_candles}"
-                ],
+                warnings=[f"Insufficient candles: {len(cleaned)}/{self.min_candles}"],
             )
 
-        closes = [
-            candle["close"]
-            for candle in cleaned
-        ]
-
+        closes = [candle["close"] for candle in cleaned]
         last_price = closes[-1]
 
-        # -----------------------------
         # EMA
-        # -----------------------------
+        ema20, ema20_previous = _latest_and_previous(closes, EMA_FAST)
+        ema50, ema50_previous = _latest_and_previous(closes, EMA_MID)
+        ema200, _ = _latest_and_previous(closes, EMA_SLOW)
 
-        ema20, ema20_previous = _latest_and_previous(
-            closes,
-            EMA_FAST,
-        )
-
-        ema50, ema50_previous = _latest_and_previous(
-            closes,
-            EMA_MID,
-        )
-
-        ema200, _ = _latest_and_previous(
-            closes,
-            EMA_SLOW,
-        )
-
-        # -----------------------------
         # RSI
-        # -----------------------------
+        rsi_value = _rsi(closes, RSI_PERIOD)
 
-        rsi_value = _rsi(
-            closes,
-            RSI_PERIOD,
-        )
-
-        # -----------------------------
         # MACD
-        # -----------------------------
+        macd_value, macd_signal, macd_histogram = _macd(closes)
 
-        macd_value, macd_signal, macd_histogram = (
-            _macd(closes)
-        )
-
-        # -----------------------------
         # ADX
-        # -----------------------------
+        adx_value, plus_di, minus_di = _adx(cleaned, ADX_PERIOD)
 
-        adx_value, plus_di, minus_di = _adx(
-            cleaned,
-            ADX_PERIOD,
-        )
-
-        # -----------------------------
         # ATR
-        # -----------------------------
+        atr_value = _atr(cleaned, ATR_PERIOD)
+        atr_percent = (atr_value / last_price) * 100.0 if atr_value is not None and last_price > 0 else None
 
-        atr_value = _atr(
-            cleaned,
-            ATR_PERIOD,
-        )
-
-        atr_percent = (
-            (atr_value / last_price) * 100.0
-            if atr_value is not None
-            and last_price > 0
-            else None
-        )
-
-        # -----------------------------
         # Bollinger Bands
-        # -----------------------------
-
-        (
-            bb_upper,
-            bb_middle,
-            bb_lower,
-            bb_width,
-            bb_position,
-        ) = _bollinger(closes)
-
-        # -----------------------------
-        # Conditions
-        # -----------------------------
+        bb_upper, bb_middle, bb_lower, bb_width, bb_position = _bollinger(closes)
 
         bullish = []
         bearish = []
 
-        if last_price > ema20:
-            bullish.append("Price above EMA20")
+        if ema20 is not None:
+            if last_price > ema20:
+                bullish.append("Price above EMA20")
+            elif last_price < ema20:
+                bearish.append("Price below EMA20")
 
-        elif last_price < ema20:
-            bearish.append("Price below EMA20")
+        if ema20 is not None and ema50 is not None:
+            if ema20 > ema50:
+                bullish.append("EMA20 above EMA50")
+            elif ema20 < ema50:
+                bearish.append("EMA20 below EMA50")
 
-        if ema20 > ema50:
-            bullish.append("EMA20 above EMA50")
+        if ema50 is not None and ema200 is not None:
+            if ema50 > ema200:
+                bullish.append("EMA50 above EMA200")
+            elif ema50 < ema200:
+                bearish.append("EMA50 below EMA200")
 
-        elif ema20 < ema50:
-            bearish.append("EMA20 below EMA50")
-
-        if ema50 > ema200:
-            bullish.append("EMA50 above EMA200")
-
-        elif ema50 < ema200:
-            bearish.append("EMA50 below EMA200")
-
-        if (
-            ema20_previous is not None
-            and ema20 > ema20_previous
-        ):
-            bullish.append("EMA20 rising")
-
-        elif (
-            ema20_previous is not None
-            and ema20 < ema20_previous
-        ):
-            bearish.append("EMA20 falling")
+        if ema20_previous is not None and ema20 is not None:
+            if ema20 > ema20_previous:
+                bullish.append("EMA20 rising")
+            elif ema20 < ema20_previous:
+                bearish.append("EMA20 falling")
 
         if rsi_value is not None:
-
             if 50 < rsi_value <= 70:
                 bullish.append("RSI positive momentum")
-
             elif rsi_value < 45:
                 bearish.append("RSI weak momentum")
-
             elif rsi_value > 75:
-                warnings.append(
-                    "RSI above 75: possible overbought condition."
-                )
+                warnings.append("RSI above 75: possible overbought condition.")
 
         if macd_histogram is not None:
-
             if macd_histogram > 0:
                 bullish.append("MACD histogram positive")
-
             elif macd_histogram < 0:
                 bearish.append("MACD histogram negative")
 
-        if (
-            plus_di is not None
-            and minus_di is not None
-        ):
-
+        if plus_di is not None and minus_di is not None:
             if plus_di > minus_di:
                 bullish.append("+DI above -DI")
-
             elif minus_di > plus_di:
                 bearish.append("-DI above +DI")
-
-        # -----------------------------
-        # Trend classification
-        # -----------------------------
 
         bullish_count = len(bullish)
         bearish_count = len(bearish)
 
-        if (
-            last_price > ema200
-            and ema20 > ema50
-            and ema50 > ema200
-            and bullish_count >= 4
-        ):
-
+        if (ema200 is not None and last_price > ema200
+                and ema20 is not None and ema50 is not None and ema200 is not None
+                and ema20 > ema50 and ema50 > ema200
+                and bullish_count >= 4):
             trend = "BULLISH"
-
-        elif (
-            last_price < ema200
-            and ema20 < ema50
-            and ema50 < ema200
-            and bearish_count >= 4
-        ):
-
+        elif (ema200 is not None and last_price < ema200
+                and ema20 is not None and ema50 is not None
+                and ema20 < ema50 and ema50 < ema200
+                and bearish_count >= 4):
             trend = "BEARISH"
-
         elif bullish_count > bearish_count:
             trend = "WEAK_BULLISH"
-
         elif bearish_count > bullish_count:
             trend = "WEAK_BEARISH"
-
         else:
             trend = "SIDEWAYS"
 
-        # -----------------------------
-        # Momentum classification
-        # -----------------------------
-
-        if (
-            rsi_value is not None
-            and macd_histogram is not None
-        ):
-
-            if (
-                rsi_value > 55
-                and macd_histogram > 0
-            ):
+        if rsi_value is not None and macd_histogram is not None:
+            if rsi_value > 55 and macd_histogram > 0:
                 momentum = "BULLISH"
-
-            elif (
-                rsi_value < 45
-                and macd_histogram < 0
-            ):
+            elif rsi_value < 45 and macd_histogram < 0:
                 momentum = "BEARISH"
-
             else:
                 momentum = "NEUTRAL"
-
         else:
             momentum = "UNKNOWN"
 
-        # -----------------------------
-        # Volatility classification
-        # -----------------------------
-
         if atr_percent is None:
-
             volatility = "UNKNOWN"
-
         elif atr_percent >= 4.0:
-
             volatility = "EXTREME"
-
         elif atr_percent >= 2.5:
-
             volatility = "HIGH"
-
         elif atr_percent >= 0.8:
-
             volatility = "NORMAL"
-
         else:
-
             volatility = "LOW"
 
-        # -----------------------------
-        # ADX warnings
-        # -----------------------------
-
         if adx_value is not None:
-
             if adx_value < 15:
-
-                warnings.append(
-                    "ADX below 15: weak trend strength."
-                )
-
+                warnings.append("ADX below 15: weak trend strength.")
             elif adx_value >= 25:
-
-                warnings.append(
-                    "ADX indicates a stronger trend."
-                )
-
-        # -----------------------------
-        # Bollinger warnings
-        # -----------------------------
+                warnings.append("ADX indicates a stronger trend.")
 
         if bb_position is not None:
-
             if bb_position > 1.0:
-
-                warnings.append(
-                    "Price is above the upper Bollinger Band."
-                )
-
+                warnings.append("Price is above the upper Bollinger Band.")
             elif bb_position < 0.0:
-
-                warnings.append(
-                    "Price is below the lower Bollinger Band."
-                )
+                warnings.append("Price is below the lower Bollinger Band.")
 
         return TechnicalAnalysisResult(
             symbol=symbol,
@@ -1051,13 +590,10 @@ def analyze_technical(
     symbol: str = "UNKNOWN",
     timeframe: str = "UNKNOWN",
 ) -> Dict[str, Any]:
-
     engine = TechnicalEngine()
-
     result = engine.analyze(
         candles=candles,
         symbol=symbol,
         timeframe=timeframe,
     )
-
     return result.to_dict()
