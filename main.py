@@ -275,30 +275,32 @@ class PipelineHandlers:
         return {"btc_regime": result, "btc_permission": permission}
 
     def analyze_candidates(self, context: dict) -> dict:
-        results = []
-        snapshots = context.get("snapshots_by_symbol", {})
-        for candidate in context.get("filtered_candidates", []):
-            symbol = symbol_of(candidate)
-            market = snapshots.get(symbol)
-            if not market: continue
-            try:
-                candles = {tf: self.e.market_data.get_klines(symbol, tf, limit=300, closed_only=True) for tf in self.config.get("scan_timeframes", ["5m", "15m"])}
-                if not candles.get("15m"): continue
+    results = []
+    snapshots = context.get("snapshots_by_symbol", {})
+    for candidate in context.get("filtered_candidates", []):
+        symbol = symbol_of(candidate)
+        market = snapshots.get(symbol)
+        if not market: 
+            continue
+        try:
+            candles = {tf: self.e.market_data.get_klines(symbol, tf, limit=300, closed_only=True) for tf in self.config.get("scan_timeframes", ["5m", "15m"])}
+            if not candles.get("15m"): 
+                continue
 
-                technical = call_engine(self.e.technical_engine, ("analyze", "evaluate"), "Technical", candles=candles["15m"], symbol=symbol)
-                structure = call_engine(self.e.structure_engine, ("analyze", "evaluate"), "Structure", candles=candles["15m"], symbol=symbol)
-                volume = call_engine(self.e.volume_engine, ("analyze", "evaluate"), "Volume", candles=candles["15m"], symbol=symbol)
-                price = finite_float(get_value(market, "last_price", "price"))
-                order_book = resolve_method(self.e.market_data, ("get_order_book", "get_depth"), "Orderbook")(symbol=symbol)
-                liquidity = call_engine(self.e.liquidity_engine, ("analyze",), "Liquidity", order_book=order_book, reference_price=price, symbol=symbol)
+            technical = call_engine(self.e.technical_engine, ("analyze", "evaluate"), "Technical", candles=candles["15m"], symbol=symbol)
+            structure = call_engine(self.e.structure_engine, ("analyze", "evaluate"), "Structure", candles=candles["15m"], symbol=symbol)
+            volume = call_engine(self.e.volume_engine, ("analyze", "evaluate"), "Volume", candles=candles["15m"], symbol=symbol)
+            price = finite_float(get_value(market, "last_price", "price"))
+            order_book = resolve_method(self.e.market_data, ("get_order_book", "get_depth"), "Orderbook")(symbol=symbol)
+            liquidity = call_engine(self.e.liquidity_engine, ("analyze",), "Liquidity", order_book=order_book, reference_price=price, symbol=symbol)
 
-                results.append({
-                    "symbol": symbol, "candidate": candidate, "market": market,
-                    "technical": technical, "structure": structure, "volume": volume, "liquidity": liquidity, "fundamental": None,
-                })
+            results.append({
+                "symbol": symbol, "candidate": candidate, "market": market,
+                "technical": technical, "structure": structure, "volume": volume, "liquidity": liquidity, "fundamental": None,
+            })
         except Exception as e:
-    logger.warning(f"Analysis skipped for {symbol}: {type(e).__name__}: {e}")
-        return {"analysis_results": results}
+            logger.warning(f"Analysis skipped for {symbol}: {type(e).__name__}: {e}")
+    return {"analysis_results": results}
 
     def build_entries(self, context: dict) -> dict:
         built = []
