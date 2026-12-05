@@ -1,7 +1,7 @@
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.7.0 (Detailed Entry Logging + Final)
+Version: 4.8.0 (Candles Passed to Entry Engine)
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 PROJECT_NAME = "Binance Spot Smart Signal Scanner V4"
-PROJECT_VERSION = "4.7.0"
+PROJECT_VERSION = "4.8.0"
 LOGGER_NAME = "v4.main"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -307,6 +307,9 @@ class PipelineHandlers:
             pass
         raise IntegrationError(f"Cannot find any orderbook method in market_data or API for {symbol}")
 
+    # ============================================================
+    # ANALYZE CANDIDATES - NOW SAVES CANDLES
+    # ============================================================
     def analyze_candidates(self, context: dict) -> dict:
         results = []
         snapshots = context.get("snapshots_by_symbol", {})
@@ -327,18 +330,21 @@ class PipelineHandlers:
                     order_book = self._get_order_book(symbol)
                     liquidity = call_engine(self.e.liquidity_engine, ("analyze",), "Liquidity", order_book=order_book, reference_price=price, symbol=symbol)
                 except Exception as liq_err:
+                    logger.warning(f"OrderBook/Liquidity unavailable for {symbol}: {liq_err}. Using neutral fallback.")
                     liquidity = {"score": 50.0, "valid": True, "approved": True, "fallback": True}
 
                 results.append({
                     "symbol": symbol, "candidate": candidate, "market": market,
-                    "technical": technical, "structure": structure, "volume": volume, "liquidity": liquidity, "fundamental": None,
+                    "technical": technical, "structure": structure, "volume": volume,
+                    "liquidity": liquidity, "fundamental": None,
+                    "candles": candles,   # <--- CRITICAL FIX: Save candles for entry engine
                 })
             except Exception as e:
                 logger.warning(f"Analysis skipped for {symbol}: {type(e).__name__}: {e}")
         return {"analysis_results": results}
 
     # ============================================================
-    # BUILD ENTRIES - DETAILED LOGGING (FIXED)
+    # BUILD ENTRIES - NOW USES CANDLES
     # ============================================================
     def build_entries(self, context: dict) -> dict:
         built = []
@@ -348,10 +354,17 @@ class PipelineHandlers:
             if price is None or price <= 0:
                 logger.info(f"Entry skip {symbol}: invalid price")
                 continue
+            
+            # Get 15m candles from saved analysis
+            candles_15m = item.get("candles", {}).get("15m", []) if isinstance(item.get("candles"), dict) else []
+            if not candles_15m:
+                logger.info(f"Entry skip {symbol}: no 15m candles available")
+                continue
+            
             try:
                 entry = call_engine(
                     self.e.entry_engine, ("analyze", "evaluate"), "Entry",
-                    candles=[], symbol=symbol, current_price=price,
+                    candles=candles_15m, symbol=symbol, current_price=price,
                     technical=item["technical"], structure=item["structure"]
                 )
             except Exception as e:
@@ -439,7 +452,7 @@ class V4Application:
             if not bot.is_configured():
                 logger.error("Telegram Bot Token or Chat ID missing in ENV!")
                 return
-            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.7.0).")
+            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.8.0).")
             if res.success:
                 logger.info("Telegram test message sent successfully!")
             else:
