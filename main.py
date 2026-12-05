@@ -1,7 +1,7 @@
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.5.0 (Robust Orderbook Fallback)
+Version: 4.6.0 (Full Orderbook Fallback + Liquidity Bypass)
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 PROJECT_NAME = "Binance Spot Smart Signal Scanner V4"
-PROJECT_VERSION = "4.5.0"
+PROJECT_VERSION = "4.6.0"
 LOGGER_NAME = "v4.main"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -273,12 +273,12 @@ class PipelineHandlers:
         return {"btc_regime": result, "btc_permission": permission}
 
     # ============================================================
-    # SMART ORDERBOOK FETCHER (3-tier fallback)
+    # SMART ORDERBOOK FETCHER (4-tier fallback)
     # ============================================================
     def _get_order_book(self, symbol: str):
         md = self.e.market_data
         
-        # Tier 1: Try known method names
+        # Tier 1: Try known method names on market_data
         for name in ("get_order_book", "get_orderbook", "get_depth", 
                      "get_order_book_snapshot", "fetch_order_book", 
                      "fetch_depth", "get_market_depth", "order_book"):
@@ -301,20 +301,39 @@ class PipelineHandlers:
                     except Exception:
                         continue
         
-        # Tier 3: Direct Binance public API fallback
+        # Tier 3: Direct API using requests (api.binance.com + data-api.binance.vision)
         try:
             import requests
-            r = requests.get(
-                "https://api.binance.com/api/v3/depth",
-                params={"symbol": symbol, "limit": 100},
-                timeout=10,
-            )
-            if r.status_code == 200:
-                return r.json()
+            for base_url in ("https://api.binance.com", "https://data-api.binance.vision"):
+                try:
+                    r = requests.get(
+                        f"{base_url}/api/v3/depth",
+                        params={"symbol": symbol, "limit": 100},
+                        timeout=10,
+                    )
+                    if r.status_code == 200:
+                        data = r.json()
+                        if isinstance(data, dict) and "bids" in data:
+                            return data
+                except Exception:
+                    continue
+        except ImportError:
+            logger.error("requests library not installed!")
+        
+        # Tier 4: binance_client module fallback
+        try:
+            client_module = importlib.import_module("binance_client")
+            for name in ("get_order_book", "get_depth", "fetch_depth", "order_book", "fetch_orderbook"):
+                method = getattr(client_module, name, None)
+                if callable(method):
+                    try:
+                        return invoke_by_signature(method, {"symbol": symbol, "limit": 100})
+                    except Exception:
+                        continue
         except Exception:
             pass
         
-        raise IntegrationError(f"Cannot find any orderbook method in market_data for {symbol}")
+        raise IntegrationError(f"Cannot find any orderbook method in market_data or API for {symbol}")
 
     def analyze_candidates(self, context: dict) -> dict:
         results = []
@@ -333,8 +352,14 @@ class PipelineHandlers:
                 structure = call_engine(self.e.structure_engine, ("analyze", "evaluate"), "Structure", candles=candles["15m"], symbol=symbol)
                 volume = call_engine(self.e.volume_engine, ("analyze", "evaluate"), "Volume", candles=candles["15m"], symbol=symbol)
                 price = finite_float(get_value(market, "last_price", "price"))
-                order_book = self._get_order_book(symbol)
-                liquidity = call_engine(self.e.liquidity_engine, ("analyze",), "Liquidity", order_book=order_book, reference_price=price, symbol=symbol)
+                
+                # Liquidity with fallback (orderbook may be unavailable)
+                try:
+                    order_book = self._get_order_book(symbol)
+                    liquidity = call_engine(self.e.liquidity_engine, ("analyze",), "Liquidity", order_book=order_book, reference_price=price, symbol=symbol)
+                except Exception as liq_err:
+                    logger.warning(f"OrderBook/Liquidity unavailable for {symbol}: {liq_err}. Using neutral fallback.")
+                    liquidity = {"score": 50.0, "valid": True, "approved": True, "fallback": True}
 
                 results.append({
                     "symbol": symbol, "candidate": candidate, "market": market,
@@ -348,7 +373,12 @@ class PipelineHandlers:
         built = []
         for item in context.get("analysis_results", []):
             price = finite_float(get_value(item["market"], "last_price", "price"))
-            entry = call_engine(self.e.entry_engine, ("analyze", "evaluate"), "Entry", candles=[], symbol=item["symbol"], current_price=price, technical=item["technical"], structure=item["structure"])
+            try:
+                entry = call_engine(self.e.entry_engine, ("analyze", "evaluate"), "Entry", candles=[], symbol=item["symbol"], current_price=price, technical=item["technical"], structure=item["structure"])
+            except Exception as e:
+                logger.warning(f"Entry engine failed for {item['symbol']}: {e}")
+                continue
+            
             if get_value(entry, "valid", default=False) is not True: 
                 continue
             
@@ -367,7 +397,12 @@ class PipelineHandlers:
     def calculate_risk(self, context: dict) -> dict:
         output = []
         for item in context.get("scored_candidates", []):
-            risk = self.e.risk_manager.calculate(item["candidate"], item["entry_plan"], 100.0, 1.0, 50.0)
+            try:
+                risk = self.e.risk_manager.calculate(item["candidate"], item["entry_plan"], 100.0, 1.0, 50.0)
+            except Exception as e:
+                logger.warning(f"Risk engine failed for {item['symbol']}: {e}")
+                continue
+            
             if get_value(risk, "valid", default=True) is False: 
                 continue
             layers = {k: finite_float(v) for k, v in item["layer_scores"].items()}
@@ -378,7 +413,11 @@ class PipelineHandlers:
     def validate_signals(self, context: dict) -> dict:
         validated = []
         for item in context.get("risk_scored_candidates", []):
-            validation = self.e.signal_validator.validate(item["candidate"], market=item["market"], scoring=item["scoring"], entry_plan=item["entry_plan"], risk_result=item["risk_result"])
+            try:
+                validation = self.e.signal_validator.validate(item["candidate"], market=item["market"], scoring=item["scoring"], entry_plan=item["entry_plan"], risk_result=item["risk_result"])
+            except Exception as e:
+                logger.warning(f"Validator failed for {item['symbol']}: {e}")
+                continue
             if get_value(validation, "approved", "valid", default=True) is True:
                 validated.append({**item, "validation": validation})
         return {"validated_signals": validated}
@@ -413,7 +452,7 @@ class V4Application:
             if not bot.is_configured():
                 logger.error("Telegram Bot Token or Chat ID missing in ENV!")
                 return
-            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.5.0).")
+            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.6.0).")
             if res.success:
                 logger.info("Telegram test message sent successfully!")
             else:
