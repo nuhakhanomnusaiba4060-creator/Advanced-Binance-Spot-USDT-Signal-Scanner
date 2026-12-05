@@ -110,7 +110,7 @@ class EntryEngine:
 
     VERSION = "4.0.0"
 
-    MIN_CANDLES = 30
+    MIN_CANDLES = 50
     ATR_PERIOD = 14
 
     MAX_ENTRY_DISTANCE_ATR = 1.5
