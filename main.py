@@ -370,30 +370,43 @@ class PipelineHandlers:
         return {"analysis_results": results}
 
     def build_entries(self, context: dict) -> dict:
-        built = []
-        for item in context.get("analysis_results", []):
-            price = finite_float(get_value(item["market"], "last_price", "price"))
-            try:
-                entry = call_engine(self.e.entry_engine, ("analyze", "evaluate"), "Entry", candles=[], symbol=item["symbol"], current_price=price, technical=item["technical"], structure=item["structure"])
-            except Exception as e:
-                logger.warning(f"Entry engine failed for {item['symbol']}: {e}")
-                continue
-            
-            if get_value(entry, "valid", default=False) is not True: 
-                continue
-            
-            item["layer_scores"] = {
-                "btc_regime": get_value(context.get("btc_regime"), "score", default=50),
-                "technical_structure": get_value(item["technical"], "score", default=50),
-                "volume_momentum": get_value(item["volume"], "score", default=50),
-                "liquidity_orderflow": get_value(item["liquidity"], "score", default=50),
-                "entry_quality": get_value(entry, "score", default=50),
-                "risk_reward": 50, "fundamental": 0
-            }
-            item["entry_plan"] = entry
-            built.append(item)
-        return {"entry_plans": built, "scored_candidates": built}
+    built = []
+    for item in context.get("analysis_results", []):
+        symbol = item["symbol"]
+        price = finite_float(get_value(item["market"], "last_price", "price"))
+        if price is None or price <= 0:
+            logger.info(f"Entry skip {symbol}: invalid price")
+            continue
+        try:
+            entry = call_engine(
+                self.e.entry_engine, ("analyze", "evaluate"), "Entry",
+                candles=[], symbol=symbol, current_price=price,
+                technical=item["technical"], structure=item["structure"]
+            )
+        except Exception as e:
+            logger.warning(f"Entry engine raised for {symbol}: {type(e).__name__}: {e}")
+            continue
 
+        if get_value(entry, "valid", default=False) is not True:
+            warnings = get_value(entry, "warnings", default=["unknown reason"])
+            setup = get_value(entry, "setup_type", default="NONE")
+            score = get_value(entry, "entry_quality_score", default=0)
+            logger.info(f"Entry skip {symbol}: setup={setup} score={score} reasons={warnings}")
+            continue
+
+        item["layer_scores"] = {
+            "btc_regime": get_value(context.get("btc_regime"), "score", default=50),
+            "technical_structure": get_value(item["technical"], "score", default=50),
+            "volume_momentum": get_value(item["volume"], "score", default=50),
+            "liquidity_orderflow": get_value(item["liquidity"], "score", default=50),
+            "entry_quality": get_value(entry, "entry_quality_score", default=50),
+            "risk_reward": 50, "fundamental": 0
+        }
+        item["entry_plan"] = entry
+        built.append(item)
+        logger.info(f"Entry ACCEPTED {symbol}: setup={get_value(entry, 'setup_type')} score={get_value(entry, 'entry_quality_score')}")
+    return {"entry_plans": built, "scored_candidates": built}
+    
     def calculate_risk(self, context: dict) -> dict:
         output = []
         for item in context.get("scored_candidates", []):
