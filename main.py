@@ -1,7 +1,7 @@
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.4.2 (Final Indentation Fix)
+Version: 4.5.0 (Robust Orderbook Fallback)
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 PROJECT_NAME = "Binance Spot Smart Signal Scanner V4"
-PROJECT_VERSION = "4.4.2"
+PROJECT_VERSION = "4.5.0"
 LOGGER_NAME = "v4.main"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -272,6 +272,50 @@ class PipelineHandlers:
         permission = explicit_bool(get_value(result, "allow_new_longs", "buy_allowed", "long_allowed"))
         return {"btc_regime": result, "btc_permission": permission}
 
+    # ============================================================
+    # SMART ORDERBOOK FETCHER (3-tier fallback)
+    # ============================================================
+    def _get_order_book(self, symbol: str):
+        md = self.e.market_data
+        
+        # Tier 1: Try known method names
+        for name in ("get_order_book", "get_orderbook", "get_depth", 
+                     "get_order_book_snapshot", "fetch_order_book", 
+                     "fetch_depth", "get_market_depth", "order_book"):
+            method = getattr(md, name, None)
+            if callable(method):
+                try:
+                    return invoke_by_signature(method, {"symbol": symbol, "limit": 100, "depth": 100})
+                except Exception:
+                    continue
+        
+        # Tier 2: Scan all methods for one matching "order" / "book" / "depth"
+        for attr_name in dir(md):
+            if attr_name.startswith("_"):
+                continue
+            if any(kw in attr_name.lower() for kw in ("order", "book", "depth")):
+                method = getattr(md, attr_name, None)
+                if callable(method):
+                    try:
+                        return invoke_by_signature(method, {"symbol": symbol, "limit": 100, "depth": 100})
+                    except Exception:
+                        continue
+        
+        # Tier 3: Direct Binance public API fallback
+        try:
+            import requests
+            r = requests.get(
+                "https://api.binance.com/api/v3/depth",
+                params={"symbol": symbol, "limit": 100},
+                timeout=10,
+            )
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        
+        raise IntegrationError(f"Cannot find any orderbook method in market_data for {symbol}")
+
     def analyze_candidates(self, context: dict) -> dict:
         results = []
         snapshots = context.get("snapshots_by_symbol", {})
@@ -289,7 +333,7 @@ class PipelineHandlers:
                 structure = call_engine(self.e.structure_engine, ("analyze", "evaluate"), "Structure", candles=candles["15m"], symbol=symbol)
                 volume = call_engine(self.e.volume_engine, ("analyze", "evaluate"), "Volume", candles=candles["15m"], symbol=symbol)
                 price = finite_float(get_value(market, "last_price", "price"))
-                order_book = resolve_method(self.e.market_data, ("get_order_book", "get_depth"), "Orderbook")(symbol=symbol)
+                order_book = self._get_order_book(symbol)
                 liquidity = call_engine(self.e.liquidity_engine, ("analyze",), "Liquidity", order_book=order_book, reference_price=price, symbol=symbol)
 
                 results.append({
@@ -304,7 +348,7 @@ class PipelineHandlers:
         built = []
         for item in context.get("analysis_results", []):
             price = finite_float(get_value(item["market"], "last_price", "price"))
-            entry = call_engine(self.e.entry_engine, ("analyze", "evaluate"), "Entry", candles=[], symbol=item["symbol"], current_price=price, technical=item["technical"])
+            entry = call_engine(self.e.entry_engine, ("analyze", "evaluate"), "Entry", candles=[], symbol=item["symbol"], current_price=price, technical=item["technical"], structure=item["structure"])
             if get_value(entry, "valid", default=False) is not True: 
                 continue
             
@@ -369,7 +413,7 @@ class V4Application:
             if not bot.is_configured():
                 logger.error("Telegram Bot Token or Chat ID missing in ENV!")
                 return
-            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.4.2).")
+            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.5.0).")
             if res.success:
                 logger.info("Telegram test message sent successfully!")
             else:
