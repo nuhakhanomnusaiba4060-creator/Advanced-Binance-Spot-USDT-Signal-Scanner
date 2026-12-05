@@ -1,7 +1,7 @@
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.8.0 (Candles Passed to Entry Engine)
+Version: 4.9.0 (Risk Manager Method Fixed)
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 PROJECT_NAME = "Binance Spot Smart Signal Scanner V4"
-PROJECT_VERSION = "4.8.0"
+PROJECT_VERSION = "4.9.0"
 LOGGER_NAME = "v4.main"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -307,9 +307,6 @@ class PipelineHandlers:
             pass
         raise IntegrationError(f"Cannot find any orderbook method in market_data or API for {symbol}")
 
-    # ============================================================
-    # ANALYZE CANDIDATES - NOW SAVES CANDLES
-    # ============================================================
     def analyze_candidates(self, context: dict) -> dict:
         results = []
         snapshots = context.get("snapshots_by_symbol", {})
@@ -330,22 +327,18 @@ class PipelineHandlers:
                     order_book = self._get_order_book(symbol)
                     liquidity = call_engine(self.e.liquidity_engine, ("analyze",), "Liquidity", order_book=order_book, reference_price=price, symbol=symbol)
                 except Exception as liq_err:
-                    logger.warning(f"OrderBook/Liquidity unavailable for {symbol}: {liq_err}. Using neutral fallback.")
                     liquidity = {"score": 50.0, "valid": True, "approved": True, "fallback": True}
 
                 results.append({
                     "symbol": symbol, "candidate": candidate, "market": market,
                     "technical": technical, "structure": structure, "volume": volume,
                     "liquidity": liquidity, "fundamental": None,
-                    "candles": candles,   # <--- CRITICAL FIX: Save candles for entry engine
+                    "candles": candles,
                 })
             except Exception as e:
                 logger.warning(f"Analysis skipped for {symbol}: {type(e).__name__}: {e}")
         return {"analysis_results": results}
 
-    # ============================================================
-    # BUILD ENTRIES - NOW USES CANDLES
-    # ============================================================
     def build_entries(self, context: dict) -> dict:
         built = []
         for item in context.get("analysis_results", []):
@@ -355,7 +348,6 @@ class PipelineHandlers:
                 logger.info(f"Entry skip {symbol}: invalid price")
                 continue
             
-            # Get 15m candles from saved analysis
             candles_15m = item.get("candles", {}).get("15m", []) if isinstance(item.get("candles"), dict) else []
             if not candles_15m:
                 logger.info(f"Entry skip {symbol}: no 15m candles available")
@@ -391,50 +383,109 @@ class PipelineHandlers:
             logger.info(f"✅ Entry ACCEPTED {symbol}: setup={get_value(entry, 'setup_type')} score={get_value(entry, 'entry_quality_score')}")
         return {"entry_plans": built, "scored_candidates": built}
 
+    # ============================================================
+    # CALCULATE RISK - FIXED: Use analyze() with correct signature
+    # ============================================================
     def calculate_risk(self, context: dict) -> dict:
         output = []
         for item in context.get("scored_candidates", []):
+            symbol = item["symbol"]
+            risk = None
             try:
-                risk = self.e.risk_manager.calculate(item["candidate"], item["entry_plan"], 100.0, 1.0, 50.0)
+                # RiskManager has analyze() (not calculate)
+                # Signature: analyze(signal, capital_usdt, minimum_net_rr=None)
+                # The 'signal' should be the entry_plan which has entry_price/stop_loss/target_1/2/3
+                risk = self.e.risk_manager.analyze(
+                    signal=item["entry_plan"],
+                    capital_usdt=self.config.get("capital_usdt", 100.0),
+                )
             except Exception as e:
-                logger.warning(f"Risk engine failed for {item['symbol']}: {e}")
+                logger.warning(f"Risk analyze failed for {symbol}: {type(e).__name__}: {e}")
+                # Fallback to evaluate if analyze failed
+                try:
+                    risk = self.e.risk_manager.evaluate(
+                        signal=item["entry_plan"],
+                        capital_usdt=self.config.get("capital_usdt", 100.0),
+                    )
+                except Exception as e2:
+                    logger.warning(f"Risk evaluate failed for {symbol}: {type(e2).__name__}: {e2}")
+                    continue
+
+            if risk is None:
+                logger.info(f"Risk skip {symbol}: None result")
+                continue
+
+            valid = get_value(risk, "valid", default=False)
+            approved = get_value(risk, "approved", default=False)
+            if valid is not True or approved is not True:
+                reasons = get_value(risk, "rejection_reasons", default=["unknown"])
+                logger.info(f"Risk rejected {symbol}: {reasons}")
                 continue
             
-            if get_value(risk, "valid", default=True) is False: 
-                logger.info(f"Risk skip {item['symbol']}: not valid")
-                continue
             layers = {k: finite_float(v) for k, v in item["layer_scores"].items()}
-            scoring = self.e.scoring_engine.analyze(layers, gates={"data_valid": True, "btc_permission": True})
-            output.append({**item, "risk_result": risk, "scoring": scoring})
+            
+            # Compute risk_reward layer from net_rr_t2
+            net_rr = finite_float(get_value(risk, "net_rr_t2", "net_rr"))
+            if net_rr is not None and net_rr > 0:
+                layers["risk_reward"] = min(100.0, max(0.0, net_rr / 3.0 * 100.0))
+            else:
+                layers["risk_reward"] = 50.0
+            
+            # Ensure all required layers have valid values
+            for layer in self.required_layers:
+                if layers.get(layer) is None:
+                    layers[layer] = 50.0
+            
+            try:
+                scoring = self.e.scoring_engine.analyze(layers, gates={"data_valid": True, "btc_permission": True})
+            except Exception as sc_err:
+                logger.warning(f"Scoring failed for {symbol}: {sc_err}")
+                continue
+            
+            output.append({**item, "risk_result": risk, "layer_scores": layers, "scoring": scoring})
+            logger.info(f"✅ Risk+Scoring OK for {symbol}")
         return {"risk_results": output, "risk_scored_candidates": output}
 
     def validate_signals(self, context: dict) -> dict:
         validated = []
         for item in context.get("risk_scored_candidates", []):
+            symbol = item["symbol"]
             try:
-                validation = self.e.signal_validator.validate(item["candidate"], market=item["market"], scoring=item["scoring"], entry_plan=item["entry_plan"], risk_result=item["risk_result"])
+                validation = self.e.signal_validator.validate(
+                    item["candidate"],
+                    market=item["market"],
+                    scoring=item["scoring"],
+                    entry_plan=item["entry_plan"],
+                    risk_result=item["risk_result"]
+                )
             except Exception as e:
-                logger.warning(f"Validator failed for {item['symbol']}: {e}")
+                logger.warning(f"Validator failed for {symbol}: {e}")
                 continue
-            if get_value(validation, "approved", "valid", default=True) is True:
+            if get_value(validation, "approved", "valid", default=False) is True:
                 validated.append({**item, "validation": validation})
+                logger.info(f"✅ Validation OK for {symbol}")
             else:
-                logger.info(f"Validation skip {item['symbol']}: {get_value(validation, 'reasons', default='?')}")
+                reasons = get_value(validation, "reasons", "warnings", default=["unknown"])
+                logger.info(f"Validation skip {symbol}: {reasons}")
         return {"validated_signals": validated}
 
     def rank_signals(self, context: dict) -> dict:
         validated = context.get("validated_signals", [])
         if not validated: return {"ranked_signals": []}
-        result = self.e.signal_ranker.rank(validated, max_signals=3)
-        ranked = as_list(get_value(result, "ranked_signals", default=result))
-        return {"ranked_signals": ranked}
+        try:
+            result = self.e.signal_ranker.rank(validated, max_signals=self.config.get("max_signals", 3))
+        except Exception as e:
+            logger.warning(f"Ranker failed: {e}")
+            return {"ranked_signals": []}
+        ranked = as_list(get_value(result, "ranked_signals", "signals", default=result))
+        return {"ranked_signals": ranked[:self.config.get("max_signals", 3)]}
 
 # ============================================================
 # APPLICATION EXECUTION
 # ============================================================
 class V4Application:
     def __init__(self):
-        self.config = {"max_candidates": 30, "max_signals": 3, "scan_timeframes": ("5m", "15m", "1h"), "btc_timeframes": ("15m", "1h")}
+        self.config = {"max_candidates": 30, "max_signals": 3, "capital_usdt": 100.0, "scan_timeframes": ("5m", "15m", "1h"), "btc_timeframes": ("15m", "1h")}
         self.engines = EngineContainer()
         self.handlers = None
 
@@ -452,7 +503,7 @@ class V4Application:
             if not bot.is_configured():
                 logger.error("Telegram Bot Token or Chat ID missing in ENV!")
                 return
-            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.8.0).")
+            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.9.0).")
             if res.success:
                 logger.info("Telegram test message sent successfully!")
             else:
