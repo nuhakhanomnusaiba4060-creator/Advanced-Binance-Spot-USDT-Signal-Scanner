@@ -1,7 +1,7 @@
 """
 File: main.py
 System: Binance Spot Smart Signal Scanner V4
-Version: 4.6.0 (Full Orderbook Fallback + Liquidity Bypass)
+Version: 4.7.0 (Detailed Entry Logging + Final)
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 PROJECT_NAME = "Binance Spot Smart Signal Scanner V4"
-PROJECT_VERSION = "4.6.0"
+PROJECT_VERSION = "4.7.0"
 LOGGER_NAME = "v4.main"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -272,13 +272,8 @@ class PipelineHandlers:
         permission = explicit_bool(get_value(result, "allow_new_longs", "buy_allowed", "long_allowed"))
         return {"btc_regime": result, "btc_permission": permission}
 
-    # ============================================================
-    # SMART ORDERBOOK FETCHER (4-tier fallback)
-    # ============================================================
     def _get_order_book(self, symbol: str):
         md = self.e.market_data
-        
-        # Tier 1: Try known method names on market_data
         for name in ("get_order_book", "get_orderbook", "get_depth", 
                      "get_order_book_snapshot", "fetch_order_book", 
                      "fetch_depth", "get_market_depth", "order_book"):
@@ -288,11 +283,8 @@ class PipelineHandlers:
                     return invoke_by_signature(method, {"symbol": symbol, "limit": 100, "depth": 100})
                 except Exception:
                     continue
-        
-        # Tier 2: Scan all methods for one matching "order" / "book" / "depth"
         for attr_name in dir(md):
-            if attr_name.startswith("_"):
-                continue
+            if attr_name.startswith("_"): continue
             if any(kw in attr_name.lower() for kw in ("order", "book", "depth")):
                 method = getattr(md, attr_name, None)
                 if callable(method):
@@ -300,17 +292,11 @@ class PipelineHandlers:
                         return invoke_by_signature(method, {"symbol": symbol, "limit": 100, "depth": 100})
                     except Exception:
                         continue
-        
-        # Tier 3: Direct API using requests (api.binance.com + data-api.binance.vision)
         try:
             import requests
             for base_url in ("https://api.binance.com", "https://data-api.binance.vision"):
                 try:
-                    r = requests.get(
-                        f"{base_url}/api/v3/depth",
-                        params={"symbol": symbol, "limit": 100},
-                        timeout=10,
-                    )
+                    r = requests.get(f"{base_url}/api/v3/depth", params={"symbol": symbol, "limit": 100}, timeout=10)
                     if r.status_code == 200:
                         data = r.json()
                         if isinstance(data, dict) and "bids" in data:
@@ -318,21 +304,7 @@ class PipelineHandlers:
                 except Exception:
                     continue
         except ImportError:
-            logger.error("requests library not installed!")
-        
-        # Tier 4: binance_client module fallback
-        try:
-            client_module = importlib.import_module("binance_client")
-            for name in ("get_order_book", "get_depth", "fetch_depth", "order_book", "fetch_orderbook"):
-                method = getattr(client_module, name, None)
-                if callable(method):
-                    try:
-                        return invoke_by_signature(method, {"symbol": symbol, "limit": 100})
-                    except Exception:
-                        continue
-        except Exception:
             pass
-        
         raise IntegrationError(f"Cannot find any orderbook method in market_data or API for {symbol}")
 
     def analyze_candidates(self, context: dict) -> dict:
@@ -341,24 +313,20 @@ class PipelineHandlers:
         for candidate in context.get("filtered_candidates", []):
             symbol = symbol_of(candidate)
             market = snapshots.get(symbol)
-            if not market: 
-                continue
+            if not market: continue
             try:
                 candles = {tf: self.e.market_data.get_klines(symbol, tf, limit=300, closed_only=True) for tf in self.config.get("scan_timeframes", ["5m", "15m"])}
-                if not candles.get("15m"): 
-                    continue
+                if not candles.get("15m"): continue
 
                 technical = call_engine(self.e.technical_engine, ("analyze", "evaluate"), "Technical", candles=candles["15m"], symbol=symbol)
                 structure = call_engine(self.e.structure_engine, ("analyze", "evaluate"), "Structure", candles=candles["15m"], symbol=symbol)
                 volume = call_engine(self.e.volume_engine, ("analyze", "evaluate"), "Volume", candles=candles["15m"], symbol=symbol)
                 price = finite_float(get_value(market, "last_price", "price"))
                 
-                # Liquidity with fallback (orderbook may be unavailable)
                 try:
                     order_book = self._get_order_book(symbol)
                     liquidity = call_engine(self.e.liquidity_engine, ("analyze",), "Liquidity", order_book=order_book, reference_price=price, symbol=symbol)
                 except Exception as liq_err:
-                    logger.warning(f"OrderBook/Liquidity unavailable for {symbol}: {liq_err}. Using neutral fallback.")
                     liquidity = {"score": 50.0, "valid": True, "approved": True, "fallback": True}
 
                 results.append({
@@ -369,44 +337,47 @@ class PipelineHandlers:
                 logger.warning(f"Analysis skipped for {symbol}: {type(e).__name__}: {e}")
         return {"analysis_results": results}
 
+    # ============================================================
+    # BUILD ENTRIES - DETAILED LOGGING (FIXED)
+    # ============================================================
     def build_entries(self, context: dict) -> dict:
-    built = []
-    for item in context.get("analysis_results", []):
-        symbol = item["symbol"]
-        price = finite_float(get_value(item["market"], "last_price", "price"))
-        if price is None or price <= 0:
-            logger.info(f"Entry skip {symbol}: invalid price")
-            continue
-        try:
-            entry = call_engine(
-                self.e.entry_engine, ("analyze", "evaluate"), "Entry",
-                candles=[], symbol=symbol, current_price=price,
-                technical=item["technical"], structure=item["structure"]
-            )
-        except Exception as e:
-            logger.warning(f"Entry engine raised for {symbol}: {type(e).__name__}: {e}")
-            continue
+        built = []
+        for item in context.get("analysis_results", []):
+            symbol = item["symbol"]
+            price = finite_float(get_value(item["market"], "last_price", "price"))
+            if price is None or price <= 0:
+                logger.info(f"Entry skip {symbol}: invalid price")
+                continue
+            try:
+                entry = call_engine(
+                    self.e.entry_engine, ("analyze", "evaluate"), "Entry",
+                    candles=[], symbol=symbol, current_price=price,
+                    technical=item["technical"], structure=item["structure"]
+                )
+            except Exception as e:
+                logger.warning(f"Entry engine raised for {symbol}: {type(e).__name__}: {e}")
+                continue
 
-        if get_value(entry, "valid", default=False) is not True:
-            warnings = get_value(entry, "warnings", default=["unknown reason"])
-            setup = get_value(entry, "setup_type", default="NONE")
-            score = get_value(entry, "entry_quality_score", default=0)
-            logger.info(f"Entry skip {symbol}: setup={setup} score={score} reasons={warnings}")
-            continue
+            if get_value(entry, "valid", default=False) is not True:
+                warnings = get_value(entry, "warnings", default=["unknown reason"])
+                setup = get_value(entry, "setup_type", default="NONE")
+                score = get_value(entry, "entry_quality_score", default=0)
+                logger.info(f"Entry skip {symbol}: setup={setup} score={score} reasons={warnings}")
+                continue
 
-        item["layer_scores"] = {
-            "btc_regime": get_value(context.get("btc_regime"), "score", default=50),
-            "technical_structure": get_value(item["technical"], "score", default=50),
-            "volume_momentum": get_value(item["volume"], "score", default=50),
-            "liquidity_orderflow": get_value(item["liquidity"], "score", default=50),
-            "entry_quality": get_value(entry, "entry_quality_score", default=50),
-            "risk_reward": 50, "fundamental": 0
-        }
-        item["entry_plan"] = entry
-        built.append(item)
-        logger.info(f"Entry ACCEPTED {symbol}: setup={get_value(entry, 'setup_type')} score={get_value(entry, 'entry_quality_score')}")
-    return {"entry_plans": built, "scored_candidates": built}
-    
+            item["layer_scores"] = {
+                "btc_regime": get_value(context.get("btc_regime"), "score", default=50),
+                "technical_structure": get_value(item["technical"], "score", default=50),
+                "volume_momentum": get_value(item["volume"], "score", default=50),
+                "liquidity_orderflow": get_value(item["liquidity"], "score", default=50),
+                "entry_quality": get_value(entry, "entry_quality_score", default=50),
+                "risk_reward": 50, "fundamental": 0
+            }
+            item["entry_plan"] = entry
+            built.append(item)
+            logger.info(f"✅ Entry ACCEPTED {symbol}: setup={get_value(entry, 'setup_type')} score={get_value(entry, 'entry_quality_score')}")
+        return {"entry_plans": built, "scored_candidates": built}
+
     def calculate_risk(self, context: dict) -> dict:
         output = []
         for item in context.get("scored_candidates", []):
@@ -417,6 +388,7 @@ class PipelineHandlers:
                 continue
             
             if get_value(risk, "valid", default=True) is False: 
+                logger.info(f"Risk skip {item['symbol']}: not valid")
                 continue
             layers = {k: finite_float(v) for k, v in item["layer_scores"].items()}
             scoring = self.e.scoring_engine.analyze(layers, gates={"data_valid": True, "btc_permission": True})
@@ -433,6 +405,8 @@ class PipelineHandlers:
                 continue
             if get_value(validation, "approved", "valid", default=True) is True:
                 validated.append({**item, "validation": validation})
+            else:
+                logger.info(f"Validation skip {item['symbol']}: {get_value(validation, 'reasons', default='?')}")
         return {"validated_signals": validated}
 
     def rank_signals(self, context: dict) -> dict:
@@ -465,7 +439,7 @@ class V4Application:
             if not bot.is_configured():
                 logger.error("Telegram Bot Token or Chat ID missing in ENV!")
                 return
-            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.6.0).")
+            res = bot.send_signal("✅ <b>Test Message</b>\nScanner is online (v4.7.0).")
             if res.success:
                 logger.info("Telegram test message sent successfully!")
             else:
