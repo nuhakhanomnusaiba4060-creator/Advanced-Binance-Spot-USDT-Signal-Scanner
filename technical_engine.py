@@ -55,7 +55,7 @@ ATR_PERIOD = 14
 BB_PERIOD = 20
 BB_STD_MULTIPLIER = 2.0
 
-MIN_CANDLES = 200
+MIN_CANDLES = 50
 
 
 # ============================================================
